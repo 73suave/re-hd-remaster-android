@@ -14,7 +14,7 @@ import java.util.Locale;
 /** Writes a small trace to the game folder so a phone-only test can be debugged. */
 final class Diag {
     private static final Object LOCK = new Object();
-    private static final String FILE_NAME = "rehd-java.txt";
+    private static final String FILE_NAME = "rehd-log.txt";
 
     private Diag() {
     }

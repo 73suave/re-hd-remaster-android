@@ -25,16 +25,32 @@ small,p{font:2.9vh monospace;overflow-wrap:anywhere}
 .about{width:36vw;font-size:3.2vh}
 #overlay{position:fixed;inset:0;pointer-events:none}
 .pad{pointer-events:auto;position:absolute;transform:translate(-50%,-50%);padding:0;border:none;background:radial-gradient(#100b0860,transparent 73%);filter:drop-shadow(0 1px 2px black);display:grid;place-items:center}
-.pad svg{width:75%;height:75%;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linejoin:round;stroke-linecap:round}
-.pad.pressed,.pad.selected{color:white;background:#811b208c;outline:1px solid #ecd6af}
-.pad:after{content:"";position:absolute;inset:6%;background:linear-gradient(currentColor,currentColor) left top,linear-gradient(currentColor,currentColor) right top,linear-gradient(currentColor,currentColor) left bottom,linear-gradient(currentColor,currentColor) right bottom;background-size:13% 1px;background-repeat:no-repeat}
-#stick{background:url(home.webp) 0 0;background-size:482% 472%;border-radius:50%;overflow:hidden}
-#stick i{width:14%;height:14%;background:#e9cca1;transform:rotate(45deg);box-shadow:0 0 6px black}
-#fps{display:flex;justify-content:space-evenly;font-family:monospace;background:#080706bf;border-block:1px solid #ceb795}
-#fps canvas{width:24%;height:70%}
-aside{position:fixed;top:1%;left:30%;width:40%;background:#100e0df5;border:1px solid #b89d74;text-align:center;padding:1vh;font-size:3vh}
+.pad img{width:77%;height:77%;pointer-events:none;object-fit:contain}
+.pad:after{content:"";position:absolute;inset:4%;opacity:.9;pointer-events:none;background:
+linear-gradient(currentColor,currentColor) left top,linear-gradient(currentColor,currentColor) right top,linear-gradient(currentColor,currentColor) left bottom,linear-gradient(currentColor,currentColor) right bottom,
+linear-gradient(currentColor,currentColor) left top,linear-gradient(currentColor,currentColor) right top,linear-gradient(currentColor,currentColor) left bottom,linear-gradient(currentColor,currentColor) right bottom;
+background-size:14% 1.5px,14% 1.5px,14% 1.5px,14% 1.5px,1.5px 14%,1.5px 14%,1.5px 14%,1.5px 14%;background-repeat:no-repeat}
+.pad[id^=w] img{width:98%;height:98%}
+.pad[id^=w]:after{border-block:1px solid #c6a478;background:none;inset:0 -4%}
+.pad.equipped:before,#fire:before{content:"";position:absolute;bottom:5%;width:76%;height:3%;background:linear-gradient(90deg,transparent,#eb1224,transparent)}
+#eye.closed:before{content:"";position:absolute;width:70%;height:5%;transform:rotate(45deg);background:#f3d8ad;box-shadow:0 1px black}
+#stick{background:transparent url(v3/stick.png) center/contain no-repeat}
+#stick:after,#fps:after{display:none}
+#stick i{position:absolute;left:39%;top:39%;width:22%;height:22%;background:url(v3/knob.png) center/contain no-repeat;filter:drop-shadow(0 2px 3px #000)}
+.pad.pressed,.pad.selected{background-color:#79221d70;box-shadow:inset 0 0 0 1px #f0cd98}
+#stick.pressed{background-color:transparent;box-shadow:none}
+#fps{display:flex;justify-content:space-evenly;font-family:monospace;background:#080706af;border-block:1px solid #ceb795;white-space:nowrap}
+#fps span{font:bold 1.16em serif}
+#fps small{font:inherit;font-size:.89em}
+#fps canvas{width:25%;height:72%}
+aside{position:fixed;z-index:10;top:1%;left:30%;width:40%;background:#100e0df5;border:1px solid #b89d74;text-align:center;padding:1vh;font-size:3vh}
 aside button{font-size:2.8vh;margin:.3vh;padding:1.4vh .7vw}
 aside input{width:50%;vertical-align:middle;accent-color:#b63433}
 aside.low{top:auto;bottom:1%}
 [hidden]{display:none!important}
+#fps:before{content:"◆";position:absolute;font-size:.65em;left:-.5em;top:-.67em;color:#e0c69e}
+#fps:after{display:block;content:"◆";inset:auto -.5em -.64em auto;background:none;font-size:.65em;color:#e0c69e}
+aside{width:38%;left:31%}
+aside input{height:4vh}
+.pad.selected{z-index:2}
 button.padfocus{outline:3px solid #e8bf86;outline-offset:-3px;box-shadow:0 0 3vh #e8bf86aa}

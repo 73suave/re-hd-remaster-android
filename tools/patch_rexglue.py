@@ -17879,6 +17879,40 @@ inline void CollectArcPaths(const std::filesystem::path& root, int depth,
 
 }  // namespace nacho_spk
 '''
+    # VC22: apply to the embedded template and already populated SDK trees.
+    # Preserve unrelated local changes, including REHD-specific seed filters.
+    def vc22_fix(text):
+        if '// REHD_VC22_LZX' in text:
+            return text
+        old = '        stream.insert(stream.end(), raw + pos, raw + comp_size);'
+        if text.count(old) != 1:
+            raise SystemExit('vc22: unexpected final LZX chunk in nacho_spk_seed.h')
+        new = r'''        // REHD_VC22_LZX: FF | decoded BE16 | compressed BE16 | payload.
+        // The optional zero terminator and frame header are outside the bitstream.
+        const size_t left = comp_size - pos;
+        const size_t expected = dec_size - j * 32768;
+        if (left >= 5 && raw[pos] == 0xFF &&
+            ReadBE16(raw + pos + 1) == expected) {
+          const size_t packed = ReadBE16(raw + pos + 3);
+          if (!packed || packed > left - 5) {
+            bad = true;
+            break;
+          }
+          const auto* payload = raw + pos + 5;
+          stream.insert(stream.end(), payload, payload + packed);
+        } else {
+          // Preserve the original raw-tail form.
+          stream.insert(stream.end(), raw + pos, raw + comp_size);
+        }'''
+        return text.replace(old, new).replace('(final partial chunk unprefixed)',
+                '(final partial chunk extended or raw)')
+    hdr_text = vc22_fix(hdr_text)
+    if hdr.is_file():
+        original = hdr.read_text()
+        fixed = vc22_fix(original)
+        if fixed != original:
+            hdr.write_text(fixed)
+    print('vc22: SPK LZX extended tail enabled')
     if not hdr.is_file():
         hdr.write_text(hdr_text)
         print(f"patched: {hdr}")
@@ -18936,18 +18970,765 @@ def patch_cache71(sdk: pathlib.Path) -> None:
         ('  NachoSaveAndDestroyPipelineCaches();  // NACHO_VK_PIPELINE_CACHE\n  shader_storage_cache_root_.clear();', '  NachoSaveAndDestroyPipelineCaches();  // NACHO_VK_PIPELINE_CACHE\n  if (!shader_storage_cache_root_.empty())  // NACHO_CACHE71\n    NachoCache71Sync(shader_storage_cache_root_, false);\n  shader_storage_cache_root_.clear();'),
     ], 'patch_cache71_pipeline_cache.cpp')
 
-def patch_rehd_vc11(sdk: pathlib.Path) -> None:
-    """Sample command recording, never change guest state or enqueue GPU work."""
+def patch_rehd_vc21(sdk: pathlib.Path) -> None:
+    pc = sdk / "src/graphics/vulkan/pipeline_cache.cpp"
+    s = pc.read_text()
+    def add(key, body, after=False):
+        nonlocal s
+        if body in s:
+            return
+        if s.count(key) != 1:
+            raise SystemExit("vc21 anchor: " + key[:70])
+        s = s.replace(key, key+body if after else body+key)
+    add('  const char* vc20s_mode = ', '''  const bool vc21_arm = command_processor_.GetVulkanDevice()->properties().vendorID == 0x13B5u;
+''')
+    add('    unsigned nacho_threads = std::thread::hardware_concurrency();',
+        '\n    if (vc21_arm) nacho_threads = 2;  // vc21 bounded seed workers', True)
+    add('    creation_thread_count = std::min(creation_thread_count, pipeline_creations.size());',
+        '\n    if (vc21_arm) creation_thread_count = 1;  // vc21 serialized startup PSOs', True)
+    # Publish stage even when there is no work. Keep the VC19 ordering.
+    add('  // REHD_VC19_VARIANTS:', '''  nacho_stat_precompile_stage_done.store(0);
+  nacho_stat_precompile_stage_total.store(pipeline_stored_descriptions.size());
+  nacho_stat_precompile_stage_extra.store(0);
+  nacho_stat_precompile_stage.store(3);  // vc21: before argument preparation
+''')
+    # Every worker takes an index before attempting creation. Count completion
+    # once on scope exit even if creation returns false or throws.
+    add('        if (creation_index >= pipeline_creations.size()) {\n          break;\n        }', '''
+        struct Vc21Attempt {
+          ~Vc21Attempt() { nacho_stat_precompile_stage_extra.fetch_add(1); }
+        } vc21_attempt;
+''', True)
+    add('  rex::filesystem::TruncateStdioFile(\n      pipeline_storage_file_,', '''  // vc21: joined, including empty queues. Publish the terminal state last.
+  nacho_stat_precompile_stage_total.store(pipeline_stored_descriptions.size());
+  nacho_stat_precompile_stage_done.store(vc20s ? vc20s_ready : pipeline_creations.size());
+  nacho_stat_precompile_stage_extra.store(vc20s ? vc20s_defaults.load() : 0);
+  nacho_stat_precompile_stage.store(4);
+  nacho_stat_precompile_state.store(2);
+  REXGPU_INFO("vc21: joined=1 arm={} ready={} known={}", int(vc21_arm),
+              vc20s_ready, pipeline_stored_descriptions.size());
+''')
+    if s != pc.read_text():
+        pc.write_text(s)
+
+
+def patch_rehd_vc20_shaders(sdk: pathlib.Path) -> None:
+    """Pretranslate every discovered VS/PS and replay all recorded graphics states."""
+    pc = sdk / "src/graphics/vulkan/pipeline_cache.cpp"
+    src = pc.read_text()
+
+    def change(old, new):
+        nonlocal src
+        if src.count(new) == 1:
+            return
+        if src.count(old) != 1:
+            raise SystemExit(f"vc20s: unexpected SDK anchor {old[:66]!r}")
+        src = src.replace(old, new, 1)
+
+    anchor = "  ++shader_storage_index_;"
+    change(anchor, r"""  const char* vc20s_mode = std::getenv("REHD_VC20_SHADERS");
+  const bool vc20s = vc20s_mode && *vc20s_mode == '1';
+  size_t vc20s_ready = 0;
+  std::atomic<size_t> vc20s_defaults{0};
+  // A completion marker contains no SPIR-V. Rebuild the in-memory set.
+""" + anchor)
+    anchor = "  if (nacho_skip_pretranslate && shaders_.empty() && !shader_translations_needed.empty()) {"
+    change(anchor, "  if (vc20s) nacho_skip_pretranslate = false;\n" + anchor)
+    anchor = "  // NACHO_PRETRANSLATE_ALL: pre-traduz TODOS os shaders"
+    change(anchor, "  if (vc20s) nacho_seeded_hashes.clear();  // retain seed ownership in shaders_\n" + anchor)
+    change("if (!nacho_needed && translation_is_new)",
+           "if (!vc20s && !nacho_needed && translation_is_new)")
+    # Count inside the FMTNULL try (nacho_default_mod scope); inserting
+    # between catch and nacho_done_now breaks patch_fmtnull idempotency.
+    anchor = "            } catch (const std::exception& nacho_ex) {  // NACHO_FMTNULL"
+    change(anchor, """            if (vc20s) {
+              auto* def = shader->GetTranslation(nacho_default_mod);
+              if (def && def->is_translated() && def->is_valid()) ++vc20s_defaults;
+            }
+""" + anchor)
+    # Binding happens before workers are dispatched. Never create a Vulkan
+    # module for every unused seed, or race two workers for the same module.
+    anchor = "  SpirvShaderTranslator::Modification pixel_shader_modification(\n      description.pixel_shader_modification);"
+    change(anchor, """  if (vertex_shader->GetOrCreateShaderModule() == VK_NULL_HANDLE ||
+      (pixel_shader && pixel_shader->GetOrCreateShaderModule() == VK_NULL_HANDLE)) {
+    return fail("vc20s_shader_module");
+  }
+""" + anchor)
+    anchor = "  // If any pipeline descriptions were corrupted (or the whole file has excess"
+    change(anchor, r"""  if (vc20s) {
+    // The legacy progress counter may include failed attempts.
+    for (const auto& args : pipeline_creations) {
+      if (args.pipeline &&
+          args.pipeline->second.pipeline.load(std::memory_order_acquire) != VK_NULL_HANDLE &&
+          !args.pipeline->second.is_placeholder.load(std::memory_order_acquire)) {
+        ++vc20s_ready;
+      }
+    }
+    size_t variants = 0;
+    for (const auto& key : shader_translations_needed) {
+      auto it = shaders_.find(key.first);
+      if (it == shaders_.end()) continue;
+      auto* tr = it->second->GetTranslation(key.second);
+      if (tr && tr->is_translated() && tr->is_valid()) ++variants;
+    }
+    REXGPU_INFO("vc20s: spirv={}/{} variants={}/{} graphics={}/{}",
+                vc20s_defaults.load(), shaders_.size(), variants,
+                shader_translations_needed.size(), vc20s_ready,
+                pipeline_stored_descriptions.size());
+  }
+""" + anchor)
+    if src != pc.read_text():
+        pc.write_text(src)
+
+
+def patch_rehd_vc19(sdk: pathlib.Path) -> None:
+    """Replay actual PSOs and keep visibility-critical draws off placeholders."""
+    pc = sdk / "src/graphics/vulkan/pipeline_cache.cpp"
+    h = sdk / "include/rex/graphics/vulkan/pipeline_cache.h"
+    files = {p: p.read_text() for p in (pc, h)}
+
+    def change(p, old, new):
+        if files[p].count(new) == 1:
+            return
+        if files[p].count(old) != 1:
+            raise SystemExit(f"vc19: unexpected SDK anchor in {p}: {old[:65]!r}")
+        files[p] = files[p].replace(old, new, 1)
+
+    field = "  FILE* pipeline_storage_file_ = nullptr;"
+    change(h, field, field + "\n  FILE* vc19_journal_ = nullptr;  // REHD_VC19")
+    # Separate from the legacy shared backup. Keep native truncation independent
+    # of recovered records. Validate before scheduling any shader translations.
+    anchor = "  // Initialize the Xenos shader storage stream."
+    change(pc, anchor, r"""  // REHD_VC19_READ
+  const size_t vc19_native = pipeline_stored_descriptions.size();
+  const auto vc19_path = cache_root / fmt::format(
+      "vc19-{:08X}-{}-{:08X}-{}.pso", title_id, pipeline_storage_magic_api,
+      pipeline_storage_version_swapped, sizeof(PipelineStoredDescription));
+  std::set<uint64_t> vc19_seen;
+  size_t vc19_unique = 0;
+  for (size_t i = 0; i < vc19_native; ++i) {
+    const auto& rec = pipeline_stored_descriptions[i];
+    if (!vc19_seen.insert(rec.description_hash).second) continue;
+    if (i != vc19_unique) pipeline_stored_descriptions[vc19_unique] = rec;
+    ++vc19_unique;
+  }
+  pipeline_stored_descriptions.resize(vc19_unique);
+  bool vc19_can_save = true;
+  if (FILE* in = rex::filesystem::OpenFile(vc19_path, "rb")) {
+    PipelineStoredDescription rec{};
+    while (fread(&rec, sizeof(rec), 1, in) == 1) {
+      const auto& d = rec.description;
+      if (rec.description_hash != d.GetHash() || !ArePipelineRequirementsMet(d) ||
+          !vc19_seen.insert(rec.description_hash).second) continue;
+      pipeline_stored_descriptions.push_back(rec);
+      shader_translations_needed.emplace(d.vertex_shader_hash, d.vertex_shader_modification);
+      if (d.pixel_shader_hash) {
+        shader_translations_needed.emplace(d.pixel_shader_hash, d.pixel_shader_modification);
+      }
+    }
+    vc19_can_save = !ferror(in);
+    fclose(in);
+  } else {
+    std::error_code ec;
+    vc19_can_save = !std::filesystem::exists(vc19_path, ec) && !ec;
+  }
+  REXGPU_INFO("vc19: native={} recovered={} unique={}", vc19_native,
+              pipeline_stored_descriptions.size() - vc19_unique, pipeline_stored_descriptions.size());
+
+""" + anchor)
+    # A persistent counter is insufficient when the guest shader stream is empty.
+    marker = "  if (!nacho_skip_pretranslate) {\n    nacho_stat_precompile_total.store(0);"
+    if marker in files[pc]:
+        change(pc, marker, """  if (nacho_skip_pretranslate && shaders_.empty() && !shader_translations_needed.empty()) {
+    nacho_skip_pretranslate = false;  // REHD_VC19_RESEED
+    REXGPU_INFO("vc19: reseed missing shader stream");
+  }
+""" + marker)
+    # Some REHD revisions have the vc6 translation loop only in the marker
+    # branch. Ensure *all* real variants exist even if only the marker survived.
+    extra = ", false" if "bool create_shader_module" in files[h] else ""
+    anchor = "  std::vector<PipelineCreationArguments> pipeline_creations;"
+    change(pc, anchor, r"""  // REHD_VC19_VARIANTS: never translate an already prepared variant twice.
+  for (const auto& variant : shader_translations_needed) {
+    auto it = shaders_.find(variant.first);
+    if (it == shaders_.end()) continue;
+    auto* shader = it->second;
+    if (!shader->is_ucode_analyzed()) shader->AnalyzeUcode(ucode_disasm_buffer_);
+    bool fresh = false;
+    auto* tr = static_cast<VulkanShader::VulkanTranslation*>(
+        shader->GetOrCreateTranslation(variant.second, &fresh));
+    if (fresh && !TranslateAnalyzedShader(*shader_translator_, *tr@module@)) {
+      shader->DestroyTranslation(variant.second);
+    }
+  }
+""".replace("@module@", extra) + anchor)
+    anchor = "    pipeline_creations.push_back(creation_arguments);\n  }"
+    change(pc, anchor, anchor + r"""
+  // Feed character and scene-depth PSOs to the existing blocking pool first.
+  auto vc19_important = [](const PipelineCreationArguments& a) {
+    return (static_cast<const VulkanShader&>(a.vertex_shader->shader())
+                .GetUsedTextureMaskAfterTranslation() & (1u << 16)) ||
+           (a.pixel_shader && a.pixel_shader->shader().writes_depth());
+  };
+  const auto vc19_end = std::stable_partition(
+      pipeline_creations.begin(), pipeline_creations.end(), vc19_important);
+  REXGPU_INFO("vc19: warm={} priority={}", pipeline_creations.size(),
+              size_t(vc19_end - pipeline_creations.begin()));""")
+    change(pc, "sizeof(PipelineStoredDescription) * pipeline_stored_descriptions.size()));",
+           "sizeof(PipelineStoredDescription) * vc19_native));")
+    change(pc, "  if (pipeline_stored_descriptions.empty()) {",
+           "  if (!vc19_native) {  // REHD_VC19_NATIVE")
+    anchor = "  // Start the storage writing thread."
+    change(pc, anchor, r"""  // REHD_VC19_SNAPSHOT: compact using a sibling temporary file, then append
+  // directly from the storage worker. No need to wait for Android shutdown.
+  if (fflush(pipeline_storage_file_) != 0 || fflush(shader_storage_file_) != 0) {
+    REXGPU_WARN("vc19: native header flush failed");
+  }
+  if (vc19_can_save) {
+    auto tmp = vc19_path;
+    tmp += ".tmp";
+    if (FILE* out = rex::filesystem::OpenFile(tmp, "wb")) {
+      const auto n = pipeline_stored_descriptions.size();
+      bool ok = !n || fwrite(pipeline_stored_descriptions.data(),
+                             sizeof(PipelineStoredDescription), n, out) == n;
+      ok = fclose(out) == 0 && ok;
+      std::error_code ec;
+      if (ok) std::filesystem::rename(tmp, vc19_path, ec);
+      if (ok && !ec) vc19_journal_ = rex::filesystem::OpenFile(vc19_path, "ab");
+      else std::filesystem::remove(tmp, ec);
+    }
+  }
+  if (!vc19_journal_) REXGPU_WARN("vc19: journal unavailable, native storage only");
+
+""" + anchor)
+    # Join before closing. On Android a normal exit must drain both queues.
+    anchor = "  storage_write_shader_queue_.clear();"
+    change(pc, anchor, """  if (vc19_journal_) {
+    fclose(vc19_journal_);
+    vc19_journal_ = nullptr;
+  }
+""" + anchor)
+    change(pc, "      if (storage_write_thread_shutdown_) {\n        return;\n      }",
+           """      if (storage_write_thread_shutdown_ && storage_write_shader_queue_.empty() &&
+          storage_write_pipeline_queue_.empty()) {
+        return;
+      }""")
+    anchor = "      fflush(shader_storage_file_);  // NACHO_PRECOMPILE\n    }"
+    change(pc, anchor, anchor + r"""
+    if (write_pipeline && vc19_journal_) {
+      if (fwrite(&pipeline_description, sizeof(pipeline_description), 1, vc19_journal_) != 1 ||
+          fflush(vc19_journal_) != 0) {
+        REXGPU_WARN("vc19: journal write failed, native storage only");
+        fclose(vc19_journal_);
+        vc19_journal_ = nullptr;
+      } else {
+        static const bool announced = [] {
+          REXGPU_INFO("vc19: journal first_record_flushed=1");
+          return true;
+        }();
+        (void)announced;
+      }
+    }""")
+    # A placeholder causes IssueDraw to return without drawing. Only wait on
+    # a real cache miss, before inserting the placeholder into the pipeline map.
+    anchor = "  bool queued_async_creation = false;"
+    change(pc, anchor, r"""  // REHD_VC19_MISS
+  if (use_async &&
+      ((static_cast<const VulkanShader&>(vertex_shader->shader())
+            .GetUsedTextureMaskAfterTranslation() & (1u << 16)) ||
+       (pixel_shader && pixel_shader->shader().writes_depth()) ||
+       normalized_depth_control.z_write_enable)) {
+    use_async = false;
+    static const bool announced = [] {
+      REXGPU_INFO("vc19: critical_miss real_pipeline=1");
+      return true;
+    }();
+    (void)announced;
+  }
+""" + anchor)
+    for p, data in files.items():
+        if data != p.read_text():
+            p.write_text(data)
+
+
+def patch_rehd_vc18(sdk: pathlib.Path) -> None:
+    """Match explicit pixel depth to the Vulkan D24FS8 viewport representation."""
+    graphics = sdk / "src/graphics"
+    rb = graphics / "pipeline/shader/spirv_translator_rb.cpp"
+    cp = graphics / "vulkan/command_processor.cpp"
+    pch = sdk / "include/rex/graphics/vulkan/pipeline_cache.h"
+    files = {p: p.read_text() for p in (rb, cp, pch)}
+
+    def change(p, old, new):
+        if files[p].count(new) == 1:
+            return
+        if files[p].count(old) != 1:
+            raise SystemExit(f"vc18: unexpected SDK anchor in {p}: {old[:70]!r}")
+        files[p] = files[p].replace(old, new, 1)
+
+    # GetHostViewportInfo(... full_float24_in_0_to_1=true) maps guest Z
+    # to Z/2 on host D24FS8. gl_FragDepth replaces viewport-derived depth.
+    # Float24Truncating/Rounding already remap via Depth20e4To32(..., true).
+    # The fast mode shares a shader across depth formats, so use the draw flag.
+    end = """      builder_->createStore(depth, output_fragment_depth_);
+    }
+  }
+
+  if (edram_fragment_shader_interlock_) {"""
+    change(rb, end, """      builder_->createStore(depth, output_fragment_depth_);
+    } else if (current_shader().writes_depth()) {
+      // REHD_VC18_ODEPTH: only the non-interlocked, non-quantizing host path.
+      const spv::Id vc18_float = builder_->createBinOp(
+          spv::OpINotEqual, type_bool_,
+          builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, main_system_constant_flags_,
+                                builder_->makeUintConstant(kSysFlag_DepthFloat24)),
+          const_uint_0_);
+      const spv::Id vc18_z = builder_->createLoad(output_fragment_depth_, spv::NoPrecision);
+      const spv::Id vc18_host_z = builder_->createNoContractionBinOp(
+          spv::OpFMul, type_float_, vc18_z, builder_->makeFloatConstant(0.5f));
+      builder_->createStore(builder_->createTriOp(spv::OpSelect, type_float_, vc18_float,
+                                                 vc18_host_z, vc18_z),
+                            output_fragment_depth_);
+    }
+  }
+
+  if (edram_fragment_shader_interlock_) {""")
+    anchor = "  // Invalidate textures in memexported memory and watch for changes."
+    change(cp, anchor, """  // REHD_VC18_DRAW: one engagement marker after recording an explicit Z draw.
+  if (host_render_targets_used && pixel_shader && pixel_shader->writes_depth() &&
+      normalized_depth_control.z_enable && normalized_depth_control.z_write_enable &&
+      regs.Get<reg::RB_DEPTH_INFO>().depth_format == xenos::DepthRenderTargetFormat::kD24FS8) {
+    // Only identify a captured depth pass. Shader hashes never gate the fix.
+    const auto vc18_ps = pixel_shader->ucode_data_hash();
+    if (!normalized_color_mask && index_count == 4 &&
+        (vc18_ps == 0x96f12e1ba2bcbec7ull || vc18_ps == 0xf9308e2851726d25ull)) {
+      static const bool vc18_marked = [&] {
+        REXGPU_INFO("vc18: odepth=D24FS8 route={} z_write=1 captured_pass=1",
+                    render_target_cache_->depth_float24_convert_in_pixel_shader()
+                        ? "20e4" : "half");
+        return true;
+      }();
+      (void)vc18_marked;
+    }
+  }
+
+""" + anchor)
+    # REHD_VC18_CACHE: invalidate stored pipeline descriptions so the
+    # translated shaders regenerate with the odepth correction.
+    change(pch, "static constexpr uint32_t kVersion = 0x20260228;",
+           "static constexpr uint32_t kVersion = 0x20261228;  // REHD_VC18_CACHE")
+    for p, data in files.items():
+        if p.read_text() != data:
+            p.write_text(data)
+
+
+def patch_rehd_vc17(sdk: pathlib.Path) -> None:
+    """Match the declared uniform layout and guest index width on Vulkan."""
+    g = sdk / "src/graphics"
+    h = sdk / "include/rex/graphics/pipeline/shader/spirv_translator.h"
+    vs = g / "pipeline/shader/spirv_translator.cpp"
+    cp = g / "vulkan/command_processor.cpp"
+    pipe = g / "vulkan/pipeline_cache.cpp"
+    files = {p: p.read_text() for p in (h, vs, cp, pipe)}
+
+    def change(p, old, new):
+        if files[p].count(new) == 1:
+            return
+        if files[p].count(old) != 1:
+            raise SystemExit(f"vc17: unexpected SDK anchor in {p}: {old[:64]!r}")
+        files[p] = files[p].replace(old, new, 1)
+
+    # All SPIR-V decorations, GS and tessellation helpers use offsetof.
+    # Keep member ordinals, array strides and the descriptor layout intact.
+    # Fill the four-byte hole before the planes with the scalar that used
+    # to follow point_screen_diameter_to_ndc_radius. Keep every later offset.
+    change(h, """    uint32_t compute_memexport_vertex_count;
+    float user_clip_planes[6][4];""",
+           """    uint32_t compute_memexport_vertex_count;
+    uint32_t textures_resolution_scaled;  // REHD_VC17_STD140: one bit per fetch.
+    alignas(16) float user_clip_planes[6][4];""")
+    old = """    // One bit per texture fetch constant indicating that it references a
+    // draw-resolution-scaled texture.
+    uint32_t textures_resolution_scaled;
+"""
+    if old in files[h]:
+        files[h] = files[h].replace(old, "", 1)
+    if files[h].count("uint32_t textures_resolution_scaled;") != 1:
+        raise SystemExit("vc17: unexpected scaled texture field")
+    anchor = "  const SystemConstant system_constants[] = {"
+    change(vs, anchor, """  // REHD_VC17_LAYOUT: reject drift between the CPU block and the VS.
+  static_assert(offsetof(SystemConstants, textures_resolution_scaled) == 28);
+  static_assert(offsetof(SystemConstants, user_clip_planes) == 32);
+  static_assert(offsetof(SystemConstants, ndc_scale) == 128);
+  static_assert(offsetof(SystemConstants, ndc_offset) == 144);
+  static_assert(offsetof(SystemConstants, texture_swizzled_signs) == 176);
+  static_assert(offsetof(SystemConstants, texture_swizzles) % 16 == 0);
+  static_assert(offsetof(SystemConstants, color_exp_bias) % 16 == 0);
+  static_assert(offsetof(SystemConstants, edram_rt_keep_mask) % 16 == 0);
+  static_assert(sizeof(SystemConstants) == 512);
+""" + anchor)
+    change(cp, """  auto vgt_max_vtx_indx = regs.Get<uint32_t>(XE_GPU_REG_VGT_MAX_VTX_INDX);
+  auto vgt_min_vtx_indx = regs.Get<uint32_t>(XE_GPU_REG_VGT_MIN_VTX_INDX);""",
+           """  // REHD_VC17_INDEX: same 24-bit domain as the post-base VS index.
+  const uint32_t vgt_max_vtx_indx = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+  const uint32_t vgt_min_vtx_indx = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;""")
+
+    # Dynamic constant references use the complete 256-entry map. Inactive
+    # influences may still execute a relative read. Avoid invalid UBO access
+    # before a later multiply by zero. Leave static packed indices untouched.
+    anchor = "  spv::Id vec4_pointer = spv::NoResult;\n  switch (operand.storage_source) {"
+    change(vs, anchor, r"""  spv::Id vc17_valid = spv::NoResult;
+  if (is_vertex_shader() && operand.storage_source == InstructionStorageSource::kConstantFloat &&
+      operand.storage_addressing_mode != InstructionStorageAddressingMode::kAbsolute) {
+    const auto& map = current_shader().constant_register_map();
+    // Signed negative indices also fail the unsigned comparison.
+    vc17_valid = builder_->createBinOp(spv::OpULessThan, type_bool_,
+        builder_->createUnaryOp(spv::OpBitcast, type_uint_, index),
+        builder_->makeUintConstant(map.float_count));
+    index = builder_->createTriOp(spv::OpSelect, type_int_, vc17_valid, index, const_int_0_);
+  }
+""" + anchor)
+    change(vs, "  return builder_->createLoad(vec4_pointer, spv::NoPrecision);",
+           """  spv::Id loaded = builder_->createLoad(vec4_pointer, spv::NoPrecision);
+  if (vc17_valid != spv::NoResult) {
+    loaded = builder_->createTriOp(spv::OpSelect, type_float4_,
+        builder_->smearScalar(spv::NoPrecision, vc17_valid, type_bool4_), loaded, const_float4_0_);
+  }
+  return loaded;""")
+    change(pipe, "#include <cstdint>\n", "#include <cstdlib>  // REHD_VC17\n#include <cstdint>\n")
+    anchor = "    description_out.front_face_clockwise = pa_su_sc_mode_cntl.face != 0;"
+    change(pipe, anchor, anchor + r"""
+    // REHD_VC17_RASTER: include overrides in the pipeline key before lookup.
+    // Match the observed full-view passes, including depth-only partners.
+    // No change to shadow subrects, index restart, viewport or depth compare.
+    const auto& vc17_vs = static_cast<const VulkanShader&>(vertex_shader->shader());
+    if (!tessellated && geometry_shader == PipelineGeometryShader::kNone &&
+        primitive_topology == PipelinePrimitiveTopology::kTriangleList &&
+        !description_out.primitive_restart && !cull_front && cull_back &&
+        !regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable &&
+        normalized_depth_control.z_enable && normalized_depth_control.z_write_enable &&
+        normalized_depth_control.zfunc == xenos::CompareFunction::kGreaterEqual &&
+        (vc17_vs.constant_register_map().vertex_fetch_bitmap[2] & (1u << 31)) &&
+        (vc17_vs.GetUsedTextureMaskAfterTranslation() & (1u << 16)) &&
+        regs.GetTextureFetch(16).format == xenos::TextureFormat::k_32_32_32_32_FLOAT) {
+      draw_util::Scissor area;
+      draw_util::GetScissor(regs, area);
+      if (!area.offset[0] && !area.offset[1] &&
+          ((area.extent[0] == 1280 && area.extent[1] == 960) ||
+           (area.extent[0] == 640 && area.extent[1] == 480))) {
+        static const bool alternate = [] {
+          const char* p = std::getenv("REHD_VC17_RASTER");
+          return p && p[0] == '1' && !p[1];
+        }();
+        if (alternate) {
+          description_out.cull_back = 0;
+          description_out.depth_clamp_enable = device_properties.depthClamp ? 1 : 0;
+        }
+        static const bool marked = [&] {
+          REXGPU_INFO("vc17: pipeline route={} cull_back={} depth_clamp={} z=ge_write",
+                      alternate ? "raster" : "guest", unsigned(description_out.cull_back),
+                      unsigned(description_out.depth_clamp_enable));
+          return true;
+        }();
+        (void)marked;
+      }
+    }""")
+    for p, s in files.items():
+        if p.read_text() != s:
+            p.write_text(s)
+
+
+def patch_rehd_vc16(sdk: pathlib.Path) -> None:
+    """VC16: bounded VS reads for the observed linear float4 table."""
+    graphics = sdk / "src/graphics"
+    fetch = graphics / "pipeline/shader/spirv_translator_fetch.cpp"
+    cp = graphics / "vulkan/command_processor.cpp"
+    files = {p: p.read_text() for p in (fetch, cp)}
+
+    def change(p, old, new, count=1):
+        s = files[p]
+        if s.count(new) == count:
+            return
+        if s.count(old) != count:
+            raise SystemExit(f"vc16: unexpected SDK anchor in {p}: {old[:80]!r}")
+        files[p] = s.replace(old, new)
+
+    change(fetch, '#include <climits>', '#include <climits>\n#include <cstdlib>  // REHD_VC16')
+    # SPIR-V forbids OpVectorTimesScalar for a single extracted component.
+    change(fetch, 'spv::OpVectorTimesScalar, result_type, result,',
+           'used_format_component_count == 1 ? spv::OpFMul : spv::OpVectorTimesScalar, result_type, result,', 3)
+    change(fetch, 'spv::OpVectorTimesScalar, builder_->getTypeId(result), result,',
+           'used_format_component_count == 1 ? spv::OpFMul : spv::OpVectorTimesScalar, builder_->getTypeId(result), result,')
+    change(fetch, 'packed_scales_same &= extracted_width != extracted_widths[0];',
+           'packed_scales_same &= extracted_width == extracted_widths[0];')
+
+    anchor = '  uint32_t used_texture_mask =\n'
+    change(cp, anchor, r"""  // REHD_VC16_RANGE: before RequestTextures and render-pass entry.
+  if (vertex_shader->GetUsedTextureMaskAfterTranslation() & (1u << 16)) {
+    const auto vc16_t = regs.GetTextureFetch(16);
+    const uint32_t vc16_base = vc16_t.dword_1 & 0xfffff000u;
+    constexpr uint32_t vc16_bytes = 768u * 64u * 16u;
+    if (vc16_t.dword_0 == 0x06024956u && (vc16_t.dword_1 & 4095u) == 0xa6u &&
+        vc16_t.dword_2 == 0x7e2ffu && vc16_t.dword_3 == 0xd11u &&
+        vc16_t.dword_4 == 0 && vc16_t.dword_5 == 0x218u &&
+        vc16_base && vc16_base <= 0x20000000u - vc16_bytes) {
+      static const bool vc16_image = [] {
+        const char* p = std::getenv("REHD_VC16_IMAGE");
+        return p && p[0] == '1' && !p[1];
+      }();
+      if (!vc16_image && !shared_memory_->RequestRange(vc16_base, vc16_bytes)) {
+        return draw_fail("vc16_table_range");
+      }
+      static const bool marked = [] {
+        REXGPU_INFO("vc16: vs_table slot=16 fmt=38 pitch=768 rows=64 route={}",
+                    vc16_image ? "image" : "ssbo");
+        return true;
+      }();
+      (void)marked;
+    }
+  }
+""" + anchor)
+    sample = """          SampleTexture(texture_parameters, image_operands_mask, image_2d_array_or_cube_unsigned,
+                        image_2d_array_or_cube_signed, sampler, is_any_unsigned, is_any_signed,
+                        sample_result_unsigned, sample_result_signed);"""
+    change(fetch, sample, r"""          // REHD_VC16_TABLE: no PS, cube, filtered or stacked override.
+          auto vc16_normal = [&] {
+            SampleTexture(texture_parameters, image_operands_mask, image_2d_array_or_cube_unsigned,
+                          image_2d_array_or_cube_signed, sampler, is_any_unsigned, is_any_signed,
+                          sample_result_unsigned, sample_result_signed);
+          };
+          auto vc16_point = [](xenos::TextureFilter f) {
+            return f == xenos::TextureFilter::kPoint || f == xenos::TextureFilter::kUseFetchConst;
+          };
+          if (!is_vertex_shader() || fetch_constant_index != 16 ||
+              instr.dimension != xenos::FetchOpDimension::k2D ||
+              instr.opcode != ucode::FetchOpcode::kTextureFetch ||
+              !vc16_point(instr.attributes.mag_filter) || !vc16_point(instr.attributes.min_filter)) {
+            vc16_normal();
+          } else {
+            static const bool image = [] {
+              const char* p = std::getenv("REHD_VC16_IMAGE");
+              const bool alt = p && p[0] == '1' && !p[1];
+              std::fputs(alt ? "vc16: vs_emit=image\n" : "vc16: vs_emit=ssbo\n", stderr);
+              return alt;
+            }();
+            // Fetch constants are dynamic. Never key on a VA or shader hash.
+            auto word = [&](uint32_t n) {
+              uint32_t k = fetch_constant_word_0_index + n;
+              id_vector_temp_.clear();
+              id_vector_temp_.push_back(const_int_0_);
+              id_vector_temp_.push_back(builder_->makeIntConstant(int(k >> 2)));
+              id_vector_temp_.push_back(builder_->makeIntConstant(int(k & 3)));
+              return builder_->createLoad(builder_->createAccessChain(
+                  spv::StorageClassUniform, uniform_fetch_constants_, id_vector_temp_), spv::NoPrecision);
+            };
+            auto u = [&](uint32_t v) { return builder_->makeUintConstant(v); };
+            auto eq = [&](spv::Id a, uint32_t v) {
+              return builder_->createBinOp(spv::OpIEqual, type_bool_, a, u(v));
+            };
+            spv::Id w1 = word(1);
+            spv::Id base = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, w1, u(0xfffff000u));
+            spv::Id match = eq(word(0), 0x06024956u);
+            auto require_match = [&](spv::Id cond) {
+              match = builder_->createBinOp(spv::OpLogicalAnd, type_bool_, match, cond);
+            };
+            require_match(eq(builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, w1, u(4095)), 0xa6));
+            require_match(eq(word(2), 0x7e2ff));
+            require_match(eq(word(3), 0xd11));
+            require_match(eq(word(4), 0));
+            require_match(eq(word(5), 0x218));
+            require_match(builder_->createBinOp(spv::OpUGreaterThan, type_bool_, base, u(0)));
+            require_match(builder_->createBinOp(spv::OpULessThanEqual, type_bool_, base,
+                                                 u(0x20000000u - 768u * 64u * 16u)));
+            SpirvBuilder::IfBuilder table(match, spv::SelectionControlMaskNone, *builder_);
+            // XY already includes instruction offsets and the guest rounding epsilon.
+            auto texel = [&](unsigned axis, int extent) {
+              spv::Id t = builder_->createNoContractionBinOp(
+                  spv::OpFMul, type_float_, coordinates[axis], builder_->makeFloatConstant(float(extent)));
+              t = builder_->createTriBuiltinCall(type_float_, ext_inst_glsl_std_450_,
+                  GLSLstd450NClamp, t, const_float_0_, builder_->makeFloatConstant(float(extent - 1)));
+              return builder_->createUnaryOp(spv::OpConvertFToS, type_int_, t);
+            };
+            spv::Id x = texel(0, 768);
+            spv::Id y = texel(1, 64);
+            spv::Id value;
+            if (image) {
+              id_vector_temp_.clear();
+              id_vector_temp_.push_back(x);
+              id_vector_temp_.push_back(y);
+              id_vector_temp_.push_back(const_int_0_);
+              spv::Id xyz = builder_->createCompositeConstruct(type_int3_, id_vector_temp_);
+              auto op = std::make_unique<spv::Instruction>(builder_->getUniqueId(), type_float4_,
+                                                           spv::OpImageFetch);
+              op->addIdOperand(image_2d_array_or_cube_signed);
+              op->addIdOperand(xyz);
+              op->addImmediateOperand(spv::ImageOperandsLodMask);
+              op->addIdOperand(const_int_0_);
+              value = op->getResultId();
+              builder_->getBuildPoint()->addInstruction(std::move(op));
+            } else {
+              auto i = [&](int n) { return builder_->makeIntConstant(n); };
+              spv::Id idx = builder_->createBinOp(spv::OpIAdd, type_int_, x,
+                  builder_->createBinOp(spv::OpIMul, type_int_, y, i(768)));
+              spv::Id start = builder_->createUnaryOp(spv::OpBitcast, type_int_,
+                  builder_->createBinOp(spv::OpShiftRightLogical, type_uint_, base, u(2)));
+              spv::Id addr = builder_->createBinOp(spv::OpIAdd, type_int_, start,
+                  builder_->createBinOp(spv::OpIMul, type_int_, idx, i(4)));
+              spv::Id lanes[4];
+              for (int j = 0; j < 4; ++j) {
+                lanes[j] = LoadUint32FromSharedMemory(
+                    builder_->createBinOp(spv::OpIAdd, type_int_, addr, i(j)));
+              }
+              id_vector_temp_.assign(lanes, lanes + 4);
+              spv::Id raw = builder_->createCompositeConstruct(type_uint4_, id_vector_temp_);
+              value = builder_->createUnaryOp(spv::OpBitcast, type_float4_, EndianSwap32Uint(raw, u(2)));
+            }
+            table.makeBeginElse();
+            vc16_normal();
+            table.makeEndIf();
+            sample_result_unsigned = table.createMergePhi(value, sample_result_unsigned);
+            sample_result_signed = table.createMergePhi(value, sample_result_signed);
+          }""")
+    for p, data in files.items():
+        if data != p.read_text():
+            p.write_text(data)
+
+
+def patch_rehd_vc15(sdk: pathlib.Path) -> None:
+    """Keep guest color exponent independent of mip bias in Vulkan shaders."""
+    graphics = sdk / "src/graphics"
+    shader = graphics / "pipeline/shader"
+    fetch = shader / "spirv_translator_fetch.cpp"
+    alu = shader / "spirv_translator_alu.cpp"
+    tc = graphics / "vulkan/texture_cache.cpp"
+    files = {p: p.read_text() for p in (fetch, alu, tc)}
+
+    def change(p, old, new):
+        s = files[p]
+        if s.count(new) == 1:
+            return
+        if s.count(old) != 1:
+            raise SystemExit(f"vc15: unexpected SDK anchor in {p}: {old[:70]!r}")
+        files[p] = s.replace(old, new, 1)
+
+    change(fetch, '#include <climits>\n', '#include <cstdio>  // REHD_VC15\n#include <climits>\n')
+    change(fetch, """        // Apply the exponent bias from the bits 13:18 of the fetch constant
+        // word 4.
+        spv::Id result_exponent_bias = builder_->createBinBuiltinCall(
+            type_float_, ext_inst_glsl_std_450_, GLSLstd450Ldexp, const_float_1_,
+            builder_->createTriOp(spv::OpBitFieldSExtract, type_int_, fetch_constant_word_4_signed,
+                                  builder_->makeUintConstant(13), builder_->makeUintConstant(6)));""",
+           r"""        // REHD_VC15_EXP: xe_gpu_texture_fetch_t::exp_adjust is signed
+        // dword 3 [18:13]. Dword 4 [21:12] belongs to LOD, not color.
+        // Load at draw time: shaders are shared across materials.
+        const uint32_t vc15_index = fetch_constant_word_0_index + 3;
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(const_int_0_);
+        id_vector_temp_.push_back(builder_->makeIntConstant(int(vc15_index >> 2)));
+        id_vector_temp_.push_back(builder_->makeIntConstant(int(vc15_index & 3)));
+        spv::Id vc15_word = builder_->createLoad(
+            builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
+                                        id_vector_temp_),
+            spv::NoPrecision);
+        spv::Id vc15_exp = builder_->createTriOp(
+            spv::OpBitFieldSExtract, type_int_,
+            builder_->createUnaryOp(spv::OpBitcast, type_int_, vc15_word),
+            builder_->makeUintConstant(13), builder_->makeUintConstant(6));
+        spv::Id result_exponent_bias = builder_->createBinBuiltinCall(
+            type_float_, ext_inst_glsl_std_450_, GLSLstd450Ldexp, const_float_1_, vc15_exp);
+        if (instr.dimension == xenos::FetchOpDimension::kCube) {
+          static const bool vc15_marked = [] {
+            std::fputs("vc15: cube_spirv exp=dword3:s6@13 lod=dword4:s10@12\n", stderr);
+            return true;
+          }();
+          (void)vc15_marked;
+        }""")
+    change(fetch, '        // biasing, for result exponent biasing, and conditionally for stacked',
+           '        // biasing and conditionally for stacked')
+    change(fetch, '    //      Unconditionally LOD kTextureFetch: LOD and gradient exponent bias,\n    //      result exponent bias.',
+           '    //      kTextureFetch: LOD and gradient exponent bias.')
+    # CUBE returns (T,S,2*major,face). Y-major T needs -Z even if S is
+    # masked out. Y face ID must be generated even if T is masked out.
+    z = '        operand_neg[2] =\n            builder_->createNoContractionUnaryOp(spv::OpFNegate, type_float_, operand[2]);'
+    change(alu, z, '      }\n      if (used_result_components & 0b0011) {  // REHD_VC15_CUBE\n' + z)
+    face = '              // id = y < 0.0 ? 3.0 : 2.0'
+    change(alu, face, '            }\n            if (used_result_components & 0b1000) {\n' + face)
+    # Optional alternate cube filtering. No change to non-cube sampling.
+    change(tc, '#include <array>\n', '#include <cstdlib>  // REHD_VC15\n#include <array>\n')
+    change(tc, '  if (vulkan_device->properties().nonSeamlessCubeMap && REXCVAR_GET(non_seamless_cube_map)) {',
+           r"""  static const bool vc15_edge = [] {
+    const char* s = std::getenv("REHD_VC15_EDGE");
+    return s && s[0] == '1' && !s[1];
+  }();
+  if (vulkan_device->properties().nonSeamlessCubeMap &&
+      (vc15_edge || REXCVAR_GET(non_seamless_cube_map))) {
+    if (vc15_edge) {
+      static const bool marked = [] {
+        REXGPU_INFO("vc15: cube_sampler nonseamless=1");
+        return true;
+      }();
+      (void)marked;
+    }""")
+    for p, data in files.items():
+        if data != p.read_text():
+            p.write_text(data)
+
+
+def patch_rehd_vc12(sdk: pathlib.Path) -> None:
+    """Invalidate the physical page before releasing a stale write fault."""
+    remove_rehd_vc11(sdk)
+    path = sdk / "src/system/xmemory.cpp"
+    anchor = """      if (rex::memory::Protect(reinterpret_cast<void*>(page_base), host_page_size,
+                               rex::memory::PageAccess::kReadWrite, nullptr)) {"""
+    recovery = r"""      // REHD_VC12_STALE_WRITE: the first TriggerCallbacks consumed the lock
+      // and found no watch in this alias. A physical cache may still be valid.
+      // Serialize against watch installation until the protection change.
+      auto recovery_lock = global_critical_region_.Acquire();
+      if (physical_heap->TriggerCallbacks(global_critical_region_.Acquire(),
+                                          virtual_address, 1, true, true)) {
+        return true;  // A watch was installed while checking guest permissions.
+      }
+      // Map the actual host page back through the alias. 0xE... aliases
+      // include a 4 KiB bias, so masking the virtual address is incorrect.
+      const uint32_t pa = physical_heap->GetPhysicalAddress(virtual_address);
+      const uint32_t offset = static_cast<uint32_t>(
+          reinterpret_cast<uintptr_t>(host_address) - page_base);
+      const uint32_t first = pa >= offset ? pa - offset : 0u;
+      const uint32_t bytes = static_cast<uint32_t>(host_page_size) -
+                             (offset > pa ? offset - pa : 0u);
+      for (auto* watch : physical_memory_invalidation_callbacks_) {
+        watch->first(watch->second, first, bytes, true);
+      }
+"""
+    old = '"Recovered stale physical page protection for guest "'
+    new = '"vc12: stale_write exact=1 pa={:08X} bytes={} callbacks={} guest "'
+    args = '              virtual_address, static_cast<uint64_t>(page_base),\n              guest_protect, stale_count);'
+    src = path.read_text()
+    extra = '              first, bytes, physical_memory_invalidation_callbacks_.size(),\n'
+    if recovery + anchor in src and new in src and extra + args in src:
+        return
+    start = src.index('bool Memory::AccessViolationCallback(')
+    end = src.index('    uint32_t current_guest_protect = 0;', start)
+    part = src[start:end]
+    for a, b in [(anchor, recovery + anchor), (old, new), (args, extra + args)]:
+        if part.count(a) != 1 or b in part:
+            raise SystemExit("vc12: incompatible xmemory recovery, check SDK pin")
+        part = part.replace(a, b, 1)
+    path.write_text(src[:start] + part + src[end:])
+
+
+def remove_rehd_vc11(sdk: pathlib.Path) -> None:
+    """Strip only exact vc11b injections from cached SDK trees."""
     vk = sdk / "src/graphics/vulkan"
     cp = vk / "command_processor.cpp"
     tc = vk / "texture_cache.cpp"
 
     def before(path, anchor, block):
         data = path.read_text()
-        if data.count(anchor) != 1:
-            raise SystemExit(f"vc11: anchor missing or ambiguous: {anchor}")
-        if block + anchor not in data:
-            path.write_text(data.replace(anchor, block + anchor, 1))
+        if block + anchor in data:
+            path.write_text(data.replace(block + anchor, anchor, 1))
+        elif block in data:
+            raise SystemExit("vc12: modified vc11b block in " + str(path))
 
     before(tc, '    // Log which formats are not supported or supported via fallbacks.', r'''    // REHD_VC11_FORMAT after capability checks, before reporting fallbacks.
     if ((i >= 24 && i <= 26) || i == 49 || i == 59) {
@@ -19090,6 +19871,92 @@ static inline bool RehdSample(unsigned long long f) {
 ''')
 
 
+def patch_rehd_vc13(sdk: pathlib.Path) -> None:
+    """Reuse descriptor contents without assuming command buffer state."""
+    path = sdk / "src/graphics/vulkan/command_processor.cpp"
+    data = original = path.read_text()
+
+    def edit(old, new):
+        nonlocal data
+        if data.count(new) == 1:
+            return
+        if data.count(old) != 1:
+            raise SystemExit(f"vc13: unexpected SDK anchor {old[:90]!r}")
+        data = data.replace(old, new, 1)
+
+    edit('#include <algorithm>\n', '#include <cstdlib>  // REHD_VC13\n#include <algorithm>\n')
+    # The pinned SDK computes the compatible prefix, but never applies it.
+    suffix = """    } else {
+      // No or unknown pipeline layout previously bound - all bindings are in an
+"""
+    edit(suffix, """      // REHD_VC13_LAYOUT: sets at and after the first mismatch need binding.
+      if (descriptor_sets_kept < 32) {
+        current_graphics_descriptor_sets_bound_up_to_date_ &=
+            (UINT32_C(1) << descriptor_sets_kept) - 1;
+      }
+""" + suffix)
+    anchor = '  // Write the new constant buffers.\n'
+    edit(anchor, r"""  // REHD_VC13_FRESH: optional fallback for the captured float4 texture path.
+  static const bool vc13_fallback = [] {
+    const char* value = std::getenv("REHD_VC13_FRESH");
+    return value && value[0] == '1' && !value[1];
+  }();
+  const bool vc13_fresh = vc13_fallback &&
+      ((vertex_shader->GetUsedTextureMaskAfterTranslation() |
+        (pixel_shader ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0u)) &
+       (UINT32_C(1) << 16)) &&
+      regs.GetTextureFetch(16).format == xenos::TextureFormat::k_32_32_32_32_FLOAT;
+  if (vc13_fresh) {
+    current_constant_buffers_up_to_date_ = 0;
+    static thread_local bool announced = false;
+    if (!announced) {
+      announced = true;
+      REXGPU_INFO("vc13: fresh slot=16 fmt=38 constants=1 textures=1");
+    }
+  }
+""" + anchor)
+    edit('  if (nacho_descriptor_reuse.load(std::memory_order_relaxed) &&\n',
+         '  if (!vc13_fresh && nacho_descriptor_reuse.load(std::memory_order_relaxed) &&\n')
+    edit('    current_graphics_descriptor_sets_bound_up_to_date_ |= nacho_desc_bits;\n',
+         r"""    // REHD_VC13_REBIND: UpdateBindings has already cleared these bits.
+    // A cache hit skips vkUpdateDescriptorSets only. The normal bind loop
+    // must still enqueue the cached sets on the current command buffer.
+    static thread_local bool announced_rebind = false;
+    if (!announced_rebind) {
+      announced_rebind = true;
+      REXGPU_INFO("vc13: descriptor_hit rebind=1");
+    }
+""")
+    if data != original:
+        path.write_text(data)
+
+
+
+def patch_rehd_vc25(sdk: pathlib.Path) -> None:
+    """vc25 Beta 1.0: Mali-G615 sem fillModeNonSolid.
+
+    Log vc24 (Xiaomi MT6897, Mali-G615 MC6, driver system apos
+    MaliSX2 nao embutido): vertexPipelineStoresAndAtomics ja
+    auto-desligava, mas fillModeNonSolid com
+    vulkan_require_fill_mode_non_solid=true recusava o device
+    ("Couldn't choose a compatible Vulkan physical device",
+    "Unable to create graphics provider") e o jogo nem entrava.
+    Igual ao vertex stores: auto-desliga a exigencia nos dois
+    gates (selecao de device + command processor, copias de
+    cvar podem diferir entre libs) e segue com fallback solid
+    fill pra line/point, que pipeline_cache ja trata
+    (polygon_mode kFill quando sem fillModeNonSolid). A feature
+    so e habilitada se suportada (XE_UI_VULKAN_FEATURE copia
+    supported). Sem mexer em desempenho.
+    """
+    vd = sdk / "src/ui/vulkan/vulkan_device.cpp"
+    cp = sdk / "src/graphics/vulkan/command_processor.cpp"
+    replace_once(vd, '    if (REXCVAR_GET(vulkan_require_fill_mode_non_solid) && !supported_features.fillModeNonSolid) {\n      REXLOG_WARN(\n          "Vulkan device \'{}\' doesn\'t support fillModeNonSolid, but "\n          "vulkan_require_fill_mode_non_solid=true",\n          properties.deviceName);\n      return nullptr;\n    }\n', '    if (!supported_features.fillModeNonSolid) {\n      if (REXCVAR_GET(vulkan_require_fill_mode_non_solid)) {\n        // vc25: nacho_vc25_mali_fill_auto_off. Mali-G615 (e outras\n        // Mali) nao anuncia fillModeNonSolid; recusar o device\n        // matava o jogo antes do primeiro frame (log vc24:\n        // "Couldn\'t choose a compatible Vulkan physical device").\n        // Igual ao vertexPipelineStoresAndAtomics: desliga a\n        // exigencia automaticamente e segue com fallback solid\n        // fill pra line/point (pipeline_cache ja trata). Sem\n        // mexer em desempenho: so deixa de recusar a GPU.\n        REXCVAR_SET(vulkan_require_fill_mode_non_solid, false);\n        REXLOG_WARN(\n            "NACHO_MALI: vc25 device \'{}\' sem fillModeNonSolid - "\n            "vulkan_require_fill_mode_non_solid desligado "\n            "automaticamente (line/point fallback solid fill)",\n            properties.deviceName);\n      }\n      REXLOG_WARN(\n          "Vulkan device \'{}\' doesn\'t support fillModeNonSolid; "\n          "line/point polygon modes will fall back to solid fill",\n          properties.deviceName);\n    }\n',
+                 "nacho_vc25_mali_fill_auto_off")
+    replace_once(cp, '  if (!device_properties.fillModeNonSolid) {\n    if (REXCVAR_GET(vulkan_require_fill_mode_non_solid)) {\n      REXGPU_ERROR(\n          "Vulkan fillModeNonSolid is required for GPU emulation "\n          "(vulkan_require_fill_mode_non_solid=true), but unsupported by the "\n          "selected device");\n      return false;\n    }\n', '  if (!device_properties.fillModeNonSolid) {\n    if (REXCVAR_GET(vulkan_require_fill_mode_non_solid)) {\n      // vc25: nacho_vc25_mali_fill_cp_off. Mesmo auto-off da\n      // selecao de device (copias de cvar podem diferir entre\n      // libs): Mali sem fillModeNonSolid roda com fallback\n      // solid fill, nao e recusada.\n      REXCVAR_SET(vulkan_require_fill_mode_non_solid, false);\n      REXGPU_WARN(\n          "NACHO_MALI: vc25 device \'{}\' sem fillModeNonSolid - "\n          "vulkan_require_fill_mode_non_solid desligado "\n          "automaticamente (line/point fallback solid fill)",\n          device_properties.deviceName);\n    }\n',
+                 "nacho_vc25_mali_fill_cp_off")
+
+
 def main() -> int:
     args = [a for a in sys.argv[1:] if a != "--from-cmake"]
     from_cmake = "--from-cmake" in sys.argv[1:]
@@ -19173,8 +20040,17 @@ def main() -> int:
     patch_sysfmt68(sdk)
     patch_sysfmt69(sdk)
     patch_sysfmt70(sdk)
+    patch_rehd_vc15(sdk)
     patch_cache71(sdk)
-    patch_rehd_vc11(sdk)
+    patch_rehd_vc12(sdk)
+    patch_rehd_vc13(sdk)
+    patch_rehd_vc16(sdk)
+    patch_rehd_vc17(sdk)
+    patch_rehd_vc18(sdk)
+    patch_rehd_vc19(sdk)
+    patch_rehd_vc20_shaders(sdk)
+    patch_rehd_vc21(sdk)
+    patch_rehd_vc25(sdk)
     # Generated code lives in <repo>/generated/default. CMake runs this
     # script with the repo root as cwd; when run by hand from elsewhere,
     # fall back to the SDK's parent (rexglue-sdk/ sits in the repo root).

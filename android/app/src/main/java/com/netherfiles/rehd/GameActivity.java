@@ -42,11 +42,26 @@ public final class GameActivity extends SDLActivity {
     private float mansionStickY;
     private InputManager inputManager;
     private boolean gamepadConnected;
+    private boolean integrityBlocked;
     private final java.util.ArrayDeque<long[]> statSamples =
             new java.util.ArrayDeque<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        if (!Integrity.ok(this)) {
+            // vc24: super.onCreate e obrigatorio (SuperNotCalledException
+            // se pular). SDL so carrega libs aqui; o jogo nao comeca sem
+            // onResume/surface. Mostra o bloqueio no launcher (Activity
+            // comum) e encerra esta antes de qualquer resume.
+            integrityBlocked = true;
+            super.onCreate(savedInstanceState);
+            Intent blocked = new Intent(this, MainActivity.class);
+            blocked.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(blocked);
+            finish();
+            return;
+        }
         Diag.log("GameActivity.onCreate enter");
         try {
             String gameDir = getIntent().getStringExtra("game_dir");
@@ -105,6 +120,10 @@ public final class GameActivity extends SDLActivity {
             Diag.log("GameActivity.onCreate returned from SDLActivity");
             installMansionHud();
             installTelemetry();
+            vc21Index=new Vc21Index(gameDir);
+            Thread indexer=new Thread(vc21Index,"REHD-index");
+            indexer.setDaemon(true);
+            indexer.start();
             installPrecompileScreen();
         } catch (Throwable error) {
             Diag.logThrowable("GameActivity.onCreate", error);
@@ -124,10 +143,35 @@ public final class GameActivity extends SDLActivity {
 
     @Override
     protected void onResume() {
+        // vc24: super PRIMEIRO, sempre. Sem isso o Android lanca
+        // SuperNotCalledException em performResume (crash Beta 1.0
+        // no Xiaomi/Mali; nao era a GPU, era lifecycle).
         super.onResume();
+        if (integrityBlocked || !Integrity.ok(this)) return;
         Fullscreen.apply(this);
         if (mansionHud != null) mansionHud.onResume();
         updateGamepadAutoHide();
+    }
+
+    // V3: D-pad do controle fisico troca de arma no jogo (SDL
+    // recebe o evento normalmente); aqui so refletimos o slot
+    // no HUD via equipped(). Mapa igual ao touch: w1=cima,
+    // w4=baixo, w2=esquerda, w3=direita.
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (mansionHud != null
+                && event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+            int slot = 0;
+            switch (event.getKeyCode()) {
+                case android.view.KeyEvent.KEYCODE_DPAD_UP: slot = 1; break;
+                case android.view.KeyEvent.KEYCODE_DPAD_LEFT: slot = 2; break;
+                case android.view.KeyEvent.KEYCODE_DPAD_RIGHT: slot = 3; break;
+                case android.view.KeyEvent.KEYCODE_DPAD_DOWN: slot = 4; break;
+                default: break;
+            }
+            if (slot != 0) mansionHud.equipped(slot);
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     @Override
@@ -293,57 +337,145 @@ public final class GameActivity extends SDLActivity {
     // vc7: tela de carregamento Mansion (zip v2 do GPT) no lugar da
     // nativa; contadores nativos reais, etapa por etapa:
     // nativo 1 arquivos -> 0, 2 shaders -> 1, 3 pipelines -> 2.
-    private long precompileStartMs;
-    private long precompileLastStage = -1;
+    // vc21: inventory, never a boot dependency. Counts physical records,
+    // including distinct copies in separate packages. Do not read payloads.
+    private static final class Vc21Index implements Runnable {
+        final java.io.File root;
+        volatile boolean stop, counted;
+        volatile long fx, tex, fxTotal, texTotal;
+        int skipped;
+        final java.util.ArrayList<java.io.File> arcs = new java.util.ArrayList<>();
+        Vc21Index(String dir) { root = new java.io.File(dir, "nativeXenon"); }
+        void walk(java.io.File dir, int depth) {
+            if (stop || depth < 0) return;
+            java.io.File[] files = dir.listFiles();
+            if (files == null) { skipped++; return; }
+            for (java.io.File file : files) {
+                if (stop) return;
+                if (file.isDirectory()) { walk(file, depth-1); continue; }
+                String name = file.getName().toLowerCase(java.util.Locale.ROOT);
+                if (name.endsWith(".arc")) arcs.add(file);
+                else if (name.endsWith(".tex")) { texTotal++; if (file.length()>0) tex++; }
+                else if (name.endsWith(".efl") || name.endsWith(".efx")) {
+                    fxTotal++; if (file.length()>0) fx++;
+                }
+            }
+        }
+        void scan(java.io.File f, boolean verify) {
+            try (java.io.DataInputStream in = new java.io.DataInputStream(
+                    new java.io.BufferedInputStream(new java.io.FileInputStream(f)))) {
+                if (in.readInt()!=0x00435241 || in.readUnsignedShort()!=17) {
+                    if (!verify) skipped++;
+                    return;
+                }
+                int count = in.readUnsignedShort();
+                long end = 8L + 80L*count, bytes = f.length();
+                if (end>bytes) { if (!verify) skipped++; return; }
+                byte[] name = new byte[64];
+                for (int i=0; i<count && !stop; i++) {
+                    in.readFully(name);
+                    int type = in.readInt();
+                    long len = in.readInt() & 0xffffffffL;
+                    in.readInt();
+                    long offset = in.readInt() & 0xffffffffL;
+                    // MT class tags (~CRC32 of class name, low 31 bits).
+                    boolean isTex = type==0x241f5deb; // rTexture
+                    boolean isFx = type==0x196ad4e4 || type==0x6d5ae854 || type==0x276de8b7;
+                    if (!verify) {
+                        if (isTex) texTotal++;
+                        if (isFx) fxTotal++;
+                    } else if (len>0 && offset>=end && offset+len<=bytes) {
+                        if (isTex) tex++;
+                        if (isFx) fx++;
+                    }
+                }
+            } catch (java.io.IOException e) { skipped++; }
+        }
+        public void run() {
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                walk(root, 12);
+                for (java.io.File f : arcs) { if (stop) return; scan(f,false); }
+                counted=true;
+                for (java.io.File f : arcs) { if (stop) return; scan(f,true); }
+                if (!stop) Diag.log("vc21: index fx="+fx+"/"+fxTotal+" tex="+tex+"/"+texTotal+" skipped="+skipped);
+            } catch (RuntimeException e) { Diag.logThrowable("vc21 index",e); }
+        }
+    }
+    private Vc21Index vc21Index;
+    private long vc21Base = -1;
+    private long vc21Last = -1;
+    private int vc21Advances;
+    private void vc21Close() {
+        if (vc21Index != null) vc21Index.stop=true;
+        if (mansionHud != null) mansionHud.hideLoading();
+    }
     private boolean precompileDone;
     private void installPrecompileScreen() {
-        precompileStartMs = SystemClock.elapsedRealtime();
         if (mansionHud != null) mansionHud.shaderProgress(0, 0, 0);
         overlayHandler.post(this::updatePrecompile);
     }
+    private long vc21Shaders, vc21Total=-1;
     private void updatePrecompile() {
-        if (precompileDone) return;
+        if (precompileDone || isDestroyed()) return;
         try {
-            long elapsed = SystemClock.elapsedRealtime() - precompileStartMs;
-            long[] s = nativePrecompileStats();
-            long state = s != null && s.length > 2 ? s[2] : 0;
-            long stage = s != null && s.length > 6 ? s[3] : 0;
-            long stageDone = s != null && s.length > 6 ? s[4] : 0;
-            long stageTotal = s != null && s.length > 6 ? s[5] : 0;
-            long stageExtra = s != null && s.length > 6 ? s[6] : 0;
-            if (state == 2 || stage == 4 || elapsed > 3600000) {
-                precompileDone = true;
-                if (mansionHud != null) mansionHud.hideLoading();
-                Diag.log("precompile screen done done=" + stageDone
-                        + " total=" + stageTotal + " state=" + state
-                        + " stage=" + stage);
+            long[] s=nativePrecompileStats();
+            long state=s!=null && s.length>=3?s[2]:0;
+            int stage=s!=null && s.length>=7?(int)s[3]:0;
+            long done=stage>0?s[4]:0, total=stage>0?s[5]:0, extra=stage>0?s[6]:0;
+            long frames=nativePresentCount();
+            if (frames>=0) {
+                if (vc21Base<0 || frames<vc21Last) { vc21Base=frames; vc21Advances=0; }
+                else if (frames>vc21Last) vc21Advances++;
+                vc21Last=frames;
+            }
+            if (stage==2) {
+                vc21Shaders=Math.max(vc21Shaders,Math.min(done,total));
+                vc21Total=total;
+            }
+            boolean terminal=stage>=4 || state==2;
+            boolean playing=vc21Base>=0 && frames-vc21Base>=4 && vc21Advances>=2
+                    && (stage==0 || (stage>=2 && total>0 && done>=total));
+            boolean joined=terminal || playing;
+            Vc21Index idx=vc21Index;
+            boolean counted=idx!=null && idx.counted;
+            if (mansionHud!=null) {
+                int page=joined?3:stage<2?0:stage==2?1:2;
+                long p=stage>=4?done:stage==3?Math.min(total,Math.max(done,extra)):0;
+                long shaderDone=stage>=3 && vc21Total>=0?vc21Total:vc21Shaders;
+                String args=page+","+shaderDone+","+vc21Total+","+p+","+(stage>=3?total:-1)
+                        +","+(counted?idx.fx:0)+","+(counted?idx.fxTotal:-1)
+                        +","+(counted?idx.tex:0)+","+(counted?idx.texTotal:-1)
+                        +","+(stage==4?extra:0);
+                mansionHud.evaluateJavascript("window.vc21Progress&&window.vc21Progress("+args+")",null);
+            }
+            if (joined) {
+                precompileDone=true;
+                Diag.log("vc21: close="+(terminal?"joined":"frames")+" stage="+stage+" frames="+frames);
+                overlayHandler.postDelayed(this::vc21Close,terminal?220:0);
+                overlayHandler.postDelayed(this::vc21Close,850);
                 return;
             }
-            if (stage != precompileLastStage) {
-                precompileLastStage = stage;
-                Diag.log("precompile stage=" + stage + " done=" + stageDone
-                        + " total=" + stageTotal + " extra=" + stageExtra);
-            }
-            if (mansionHud != null) {
-                int mansionStage = stage <= 1 ? 0 : stage == 2 ? 1 : 2;
-                long done = stage <= 1 ? stageExtra : stageDone;
-                mansionHud.shaderProgress(mansionStage, done, stageTotal);
-            }
-            overlayHandler.postDelayed(this::updatePrecompile, 100);
+            overlayHandler.postDelayed(this::updatePrecompile,80);
         } catch (Throwable error) {
-            Diag.logThrowable("precompileUpdate", error);
-            precompileDone = true;
-            if (mansionHud != null) mansionHud.hideLoading();
+            Diag.logThrowable("vc21 precompile",error);
+            precompileDone=true;
+            vc21Close();
         }
     }
 
     @Override
     protected void onPause() {
-        releaseMansionInput();
-        if (mansionHud != null) {
-            mansionHud.onPause();
+        try {
+            if (!integrityBlocked && Integrity.ok(this)) {
+                releaseMansionInput();
+                if (mansionHud != null) {
+                    mansionHud.onPause();
+                }
+            }
+        } finally {
+            super.onPause();
         }
-        super.onPause();
     }
 
     /**
@@ -723,6 +855,9 @@ public final class GameActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        try {
+        if (!integrityBlocked && Integrity.ok(this)) {
+        if (vc21Index != null) vc21Index.stop=true;
         overlayHandler.removeCallbacksAndMessages(null);
         releaseMansionInput();
         if (mansionHud != null) {
@@ -736,7 +871,10 @@ public final class GameActivity extends SDLActivity {
             }
             hintSession = null;
         }
-        super.onDestroy();
+        }
+        } finally {
+            super.onDestroy();
+        }
     }
 
     /** Called from native code to open a content:// URI. */
@@ -759,7 +897,7 @@ public final class GameActivity extends SDLActivity {
                 "Fallo al iniciar el juego:\n") + error
                 + MainActivity.t("\n\nVeja ", "\n\nSee ",
                         "\n\nMira ")
-                + MainActivity.GAME_DIR + "/rehd-java.txt");
+                + MainActivity.GAME_DIR + "/rehd-log.txt");
         text.setPadding(48, 48, 48, 48);
         setContentView(text);
     }

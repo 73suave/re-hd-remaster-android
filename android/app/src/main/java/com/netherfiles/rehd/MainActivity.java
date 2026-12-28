@@ -73,7 +73,7 @@ public final class MainActivity extends Activity {
     static final String DEFAULT_GAME_DIR = "/sdcard/REHDRemaster";
     static String GAME_DIR = DEFAULT_GAME_DIR;
     /** Carimbo visivel da build (launcher, overlay, LEIA-ME, log). */
-    static final String APP_VERSION = "0.11-alfa";
+    static final String APP_VERSION = "Beta 1.0";
     // beta0.15.6: idioma automatico pelo locale do telefone
     // (pt/en/es; outro idioma cai pra en), mesma fonte de sempre.
     // 1.0: seletor manual (aba Sistema) vence o automatico --
@@ -948,6 +948,10 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Fullscreen.apply(this);
+        if (!Integrity.ok(this)) {
+            Integrity.showBlocked(this);
+            return;
+        }
         // beta0.15.1 primeiro uso: pasta salva vence; quem ja tem
         // /sdcard/REHDRemaster com jogo/save nao ve fluxo nenhum.
         // Instalacao nova: permissao de todos os arquivos e depois
@@ -1050,8 +1054,7 @@ public final class MainActivity extends Activity {
         // beta0.15.6: sem escolha salva, driver certo pelo aparelho
         // detectado (Xclipse->RADV, Mali->MaliSX2, resto->Sistema).
         driverSpinner = optionSpinner(DRIVER_LABELS,
-                driverIndex(prefs.getString("vulkan_driver_v2",
-                        detectedDriver())));
+                driverIndex(initialDriverChoice(prefs)));
         vrsSpinner = optionSpinner(VRS_LABELS,
                 indexOf(VRS_VALUES, prefs.getInt("vrs", DEFAULT_VRS),
                         DEFAULT_VRS));
@@ -1255,7 +1258,7 @@ public final class MainActivity extends Activity {
             frame.addView(mansionLauncher, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
-            Diag.log("launcher mansion 0.11-alfa on");
+            Diag.log("launcher mansion 0.13-alfa on");
         } catch (Throwable e) {
             Diag.logThrowable("launcher mansion", e);
             frame.addView(root, new FrameLayout.LayoutParams(
@@ -2396,20 +2399,19 @@ public final class MainActivity extends Activity {
         CutCard card = card("Logs", "");
         card.addView(note("pt".equals(LANG)
                 ? "Fechou o jogo? Os logs da sessão ficam aqui: "
-                  + "rehd-log, rehd-stderr, rehd-java e rehd-options. "
+                  + "rehd-log.txt (arquivo único). "
                   + "Toque em Compartilhar logs e mande direto pelo "
                   + "app que quiser (WhatsApp, e-mail...)."
                 : "es".equals(LANG)
                 ? "¿Cerraste el juego? Los registros de la sesión "
-                  + "quedan aquí: rehd-log, rehd-stderr, rehd-java y "
-                  + "rehd-options. Toca Compartir registros y "
+                  + "quedan aquí: rehd-log.txt (archivo único). "
+                  + "Toca Compartir registros y "
                   + "envíalos directo."
                 : "Closed the game? The session logs are here: "
-                  + "rehd-log, rehd-stderr, rehd-java and "
-                  + "rehd-options. Tap Share logs and send them "
+                  + "rehd-log.txt (single file). "
+                  + "Tap Share logs and send them "
                   + "straight from the app."));
-        String[] names = {"rehd-log.txt", "rehd-log-prev.txt",
-                "rehd-stderr.txt", "rehd-java.txt", "rehd-options.txt"};
+        String[] names = {"rehd-log.txt"};
         for (String name : names) {
             File f = new File(GAME_DIR, name);
             card.addView(note(name + (f.isFile()
@@ -2427,9 +2429,7 @@ public final class MainActivity extends Activity {
     }
 
     private void shareLogs() {
-        String[] names = {"rehd-log.txt", "rehd-stderr.txt",
-                "rehd-java.txt", "rehd-options.txt",
-                "rehd-log-prev.txt"};
+        String[] names = {"rehd-log.txt"};
         java.util.ArrayList<android.net.Uri> uris =
                 new java.util.ArrayList<>();
         for (String name : names) {
@@ -2619,6 +2619,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         Fullscreen.apply(this);
+        if (!Integrity.ok(this)) return;
         if (playPulse == null && playButton != null) {
             playPulse = PremiumTheme.startPlayPulse(playButton);
         }
@@ -2630,11 +2631,12 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        super.onPause();
+        if (!Integrity.ok(this)) return;
         // beta9 (A): nenhuma animacao rodando com o jogo aberto.
         PremiumTheme.stopPlayPulse(playButton, playPulse);
         playPulse = null;
         saveOptions();
-        super.onPause();
     }
 
     private int dp(int value) {
@@ -2899,6 +2901,36 @@ public final class MainActivity extends Activity {
                 + t("Driver certo: ", "Right driver: ",
                         "Driver correcto: ")
                 + driverNome + "; " + config;
+    }
+
+    /**
+     * vc25: reconhece a GPU e escolhe o driver ajustado
+     * automaticamente. Sem escolha salva, vale o detectado
+     * (Mali -> MaliSX2, Xclipse -> RADV). Se o aparelho e Mali
+     * mas ficou salvo driver de outra GPU (RADV/Turnip/PowerVR,
+     * ex. pref herdada de outro aparelho), corrige pra MaliSX2
+     * e registra no log; Sistema/Personalizado sao escolha do
+     * usuario e ficam. Nao mexe em nenhuma opcao de desempenho.
+     */
+    private static String initialDriverChoice(
+            android.content.SharedPreferences prefs) {
+        String detected = detectedDriver();
+        String saved = prefs.getString("vulkan_driver_v2", null);
+        if (saved == null) {
+            Diag.log("vc25 driver auto detected=" + detected
+                    + " saved=none choice=" + detected);
+            return detected;
+        }
+        if ("mali".equals(detected)
+                && ("radv".equals(saved) || "turnip".equals(saved)
+                        || "powervr".equals(saved))) {
+            Diag.log("vc25 driver auto detected=mali saved=" + saved
+                    + " choice=mali (driver de outra GPU corrigido)");
+            return "mali";
+        }
+        Diag.log("vc25 driver auto detected=" + detected
+                + " saved=" + saved + " choice=" + saved);
+        return saved;
     }
 
     /** Index into DRIVER_VALUES for a saved pref value. */
@@ -3577,6 +3609,10 @@ public final class MainActivity extends Activity {
             writer.write("async_shaders=" + asyncShaders + "\n");
             writer.write("adpf=" + adpf + "\n");
             writer.write("vulkan_driver=" + driver + "\n");
+            // vc26: GPU Mali detectada -> preset Mali no nativo,
+            // mesmo se o usuario escolher driver do sistema.
+            writer.write("mali_device="
+                    + ("mali".equals(detectedDriver()) ? 1 : 0) + "\n");
             writer.write("vrs=0\n");  // vc9 sem VRS
             writer.write("fifo_present=" + fifo + "\n");
             writer.write("gamma_fast=" + gamma + "\n");
@@ -4716,7 +4752,7 @@ public final class MainActivity extends Activity {
                         "Acceso a archivos: ") + access + "\n\n"
                 + (warning.length() > 0 ? warning + "\n" : "")
                 + libraryReport() + "\n"
-                + "Log: " + GAME_DIR + "/rehd-java.txt");
+                + "Log: " + GAME_DIR + "/rehd-log.txt");
     }
 
     /** Tries to load the native libraries and reports the result on screen. */

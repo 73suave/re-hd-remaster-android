@@ -67,5 +67,9 @@ public final class MansionView extends WebView {
         evaluateJavascript("window.padNav&&padNav('"+action+"')",null);
     }
     public void setAutoHidden(boolean v){evaluateJavascript("setAutoHidden("+v+")",null);}
+    // V3: arma selecionada (1-4, 0 limpa) refletida no HUD.
+    public void equipped(int slot){
+        post(()->evaluateJavascript("window.equipped&&equipped("+slot+")",null));
+    }
     @Override public void onPause(){evaluateJavascript("releaseAll()",null);super.onPause();}
 }

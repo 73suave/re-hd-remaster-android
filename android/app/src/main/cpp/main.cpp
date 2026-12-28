@@ -145,7 +145,7 @@ std::string g_game_data_path;
 
 // Kept open so a crashing thread can still write to it.
 std::atomic<int> g_crash_fd{-1};
-char g_crash_path[512] = "/sdcard/REHDRemaster/rehd-crash.txt";
+char g_crash_path[512] = "/sdcard/REHDRemaster/rehd-log.txt";
 
 void SetHostPaths(std::string game_data) {
   std::lock_guard lock(g_paths_mutex);
@@ -239,6 +239,8 @@ struct Rev2Options {
   // RT float de iluminacao ativo; correcao antes de performance).
   int skip_dump = 1;  // vc9 restaurado vc7
   int skip_mirror_notex = 1;  // vc9 restaurado vc7
+  int mali_device = 0;  // vc26: launcher detectou GPU Mali
+  int mali_preset = 0;  // vc26: preset Mali aplicado (log)
 };
 
 Rev2Options ReadRev2Options(const std::string& game_data) {
@@ -320,6 +322,8 @@ Rev2Options ReadRev2Options(const std::string& game_data) {
       options.raid_light = value;
     } else if (std::sscanf(line, "downscale_3_4=%d", &value) == 1) {
       options.downscale_3_4 = value;
+    } else if (std::sscanf(line, "mali_device=%d", &value) == 1) {
+      options.mali_device = value;  // vc26
     } else if (char driver[64];
                std::sscanf(line, "vulkan_driver=%63s", driver) == 1) {
       options.vulkan_driver = driver;
@@ -402,6 +406,39 @@ Rev2Options ReadRev2Options(const std::string& game_data) {
     options.anisotropic = 0;
     options.msaa2x = 0;
     options.pipeline_threads = 1;
+  }
+  options.mali_device = options.mali_device ? 1 : 0;
+  {
+    // vc26 preset Mali (log G615 MC6 vc25: ~10 FPS, GPU
+    // 100-160 ms/frame, fence_wait 40-50 ms, ~20 resolves de
+    // tela cheia/frame em 720p, upload ate 48 MB/s, cap 60 num
+    // titulo 30, VRS sem extensao no MaliSX2). GPU Mali e
+    // tile-based: cada resolve/pass break descarrega tile pra
+    // DRAM, entao o custo e pixel+banda, nao draw count.
+    // Corte so em Mali (driver mali ou GPU Mali detectada,
+    // mesmo com driver do sistema): cap 30 nativo, interno
+    // 960x540 (-44% pixel/resolve), gamma RT 8-bit (metade da
+    // banda), textura baixa (mip skip, menos upload), FIFO.
+    // Xclipse/Adreno intocados. Rollback A/B sem build:
+    // arquivo vazio rehd-vc26-fallback.txt na pasta do jogo.
+    std::error_code vc26_ec;
+    const bool vc26_off = std::filesystem::is_regular_file(
+        std::filesystem::path(game_data) / "rehd-vc26-fallback.txt",
+        vc26_ec);
+    if (!vc26_off &&
+        (options.mali_device || options.vulkan_driver == "mali")) {
+      options.mali_preset = 1;
+      if (options.fps_cap == 0 || options.fps_cap > 30) {
+        options.fps_cap = 30;
+      }
+      options.frame_gen = 1;
+      if (options.resolution_scale == 1) options.downscale_3_4 = 1;
+      options.gamma_fast = 1;
+      if (options.texture_quality < 1) options.texture_quality = 1;
+      options.anisotropic = 0;
+      options.msaa2x = 0;
+      options.fifo_present = 1;
+    }
   }
   if (options.vulkan_driver != "radv" &&
       options.vulkan_driver != "radv_new" &&
@@ -961,8 +998,8 @@ void TerminateHandler() {
 }
 
 void RedirectStderrToGameDir(const std::string& game_dir) {
-  const std::string path = game_dir + "/rehd-stderr.txt";
-  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  const std::string path = game_dir + "/rehd-log.txt";  // single log file
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (fd >= 0) {
     ::dup2(fd, STDERR_FILENO);
     if (fd > STDERR_FILENO) {
@@ -1899,26 +1936,22 @@ int RunAndroidApp(int argc, char** argv) {
   (void)remaining;
   rex::cvar::ApplyEnvironment();
 
+  // Separate file so the launcher can regenerate rehd-options.txt safely.
+  // VC18: previous fallback files are ignored; principal routes only.
+  const int vc13_rc = ::setenv("REHD_VC13_FRESH", "0", 1);
+
   // Keep a log next to the game so a phone-only test can still be debugged.
   // Archive the previous run's log first so each launch starts a fresh
   // rehd-log.txt instead of appending to (and rotating) the old one.
   if (!game_data.empty()) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const std::string trace_path = game_data + "/rehd-vc11.txt";
-    const int trace_rc = ::setenv("REHD_VC11_TRACE", trace_path.c_str(), 1);
-    std::fprintf(stderr, "vc11: trace_env_rc=%d period=300 last=5400\n", trace_rc);
     const fs::path log_file = fs::path(game_data) / "rehd-log.txt";
-    const fs::path prev_file = fs::path(game_data) / "rehd-log-prev.txt";
-    fs::remove(prev_file, ec);
-    ec.clear();
-    fs::rename(log_file, prev_file, ec);
-    for (int i = 1; i <= 9; ++i) {
-      ec.clear();
-      fs::remove(fs::path(game_data) / ("rehd-log." + std::to_string(i)), ec);
-    }
+    // Single log file (professor order): java + stderr + native + crash
+    // all append here; no prev/rotation files.
     const std::string log_path = log_file.string();
     if (FILE* probe = std::fopen(log_path.c_str(), "a")) {
+      std::fprintf(probe, "\n=== REHD session Beta 1.0 vc26 single-log ===\n");
       std::fclose(probe);
       rex::cvar::SetFlagByName("log_file", log_path);
     }
@@ -1935,7 +1968,8 @@ int RunAndroidApp(int argc, char** argv) {
                               "rehd-debug-log");
   rex::cvar::SetFlagByName("log_level", debug_log ? "debug" : "info");
   rex::cvar::SetFlagByName("log_flush_interval", debug_log ? "1" : "5");
-  rex::cvar::SetFlagByName("log_max_file_size_mb", "5");
+  rex::cvar::SetFlagByName("log_max_file_size_mb", "512");  // single log, no rotation files
+  rex::cvar::SetFlagByName("log_max_files", "1");
   // Persistent shader storage + async pipeline creation are SDK defaults;
   // pin them so a stray rehd.toml cannot turn the caches off. The shader
   // storage lives under cache_root (rehd-data/cache), and the Vulkan
@@ -2015,6 +2049,13 @@ int RunAndroidApp(int argc, char** argv) {
   // clear, native 2x MSAA off by default (toggle), texture cache
   // roomier so residency churn does not evict mid-gameplay.
   rex::cvar::SetFlagByName("render_target_path_vulkan", "fbo");
+  // VC18: alternate route uses the SDK's complete 20e4 conversion.
+  std::error_code vc18_ec;
+  const bool vc18_full = !game_data.empty() && std::filesystem::is_regular_file(
+      std::filesystem::path(game_data) / "rehd-vc18-fallback.txt", vc18_ec);
+  rex::cvar::SetFlagByName("depth_float24_convert_in_pixel_shader",
+                           vc18_full ? "true" : "false");
+  std::fprintf(stderr, "vc18: requested=%s\n", vc18_full ? "20e4" : "half");
   rex::cvar::SetFlagByName("readback_resolve", "none");
   rex::cvar::SetFlagByName("vulkan_readback_resolve", "false");
   rex::cvar::SetFlagByName("swap_post_effect", "none");
@@ -2023,16 +2064,32 @@ int RunAndroidApp(int argc, char** argv) {
   rex::cvar::SetFlagByName("present_render_pass_clear", "false");
   rex::cvar::SetFlagByName("native_2x_msaa",
                            options.msaa2x ? "true" : "false");
+  // REHD_VC19: keep the startup worker pool in both modes. The fallback
+  // disables runtime placeholders only, without editing launcher preferences.
+  std::error_code vc19_ec;
+  const bool vc19_sync = !game_data.empty() && std::filesystem::is_regular_file(
+      std::filesystem::path(game_data) / "rehd-vc19-fallback.txt", vc19_ec);
+  const bool vc20s = game_data.empty() || !std::filesystem::is_regular_file(
+      std::filesystem::path(game_data) / "rehd-vc20-fallback.txt", vc19_ec);
+  ::setenv("REHD_VC20_SHADERS", vc20s ? "1" : "0", 1);
+  const bool vc19_async = !vc20s && options.async_shaders && !vc19_sync;
+  std::fprintf(stderr, "vc20s: mode=%s\n", vc20s ? "all_known" : "vc19");
+  std::fprintf(stderr, "vc26: mali_preset=%d mali_device=%d fps_cap=%d downscale_3_4=%d gamma_fast=%d texture_quality=%d fifo=%d\n", options.mali_preset, options.mali_device, options.fps_cap, options.downscale_3_4, options.gamma_fast, options.texture_quality, options.fifo_present);
+  std::fprintf(stderr, "vc19: route=%s texture_soft_seconds=%d\n",
+               vc19_async ? "critical" : "sync", options.raid_light ? 120 : 180);
   rex::cvar::SetFlagByName("async_shader_compilation",
-                           options.async_shaders ? "true" : "false");
+                           vc19_async ? "true" : "false");
   // Beta0.15.3: Raid leve baixa o teto do cache de textura
   // (menos pressao de memoria/zRAM; log cap30 vmswap 536 MB).
+  // vc26: Mali tambem usa teto menor (log G615: vmswap ~700 MB
+  // com soft 768; menos pressao de memoria/zRAM).
+  const bool small_tex_cache = options.raid_light || options.mali_preset;
   rex::cvar::SetFlagByName("texture_cache_memory_limit_soft",
-                           options.raid_light ? "384" : "768");
+                           small_tex_cache ? "384" : "768");
   rex::cvar::SetFlagByName("texture_cache_memory_limit_hard",
-                           options.raid_light ? "768" : "1536");
+                           small_tex_cache ? "768" : "1536");
   rex::cvar::SetFlagByName("texture_cache_memory_limit_soft_lifetime",
-                           "120");
+                           small_tex_cache ? "120" : "180");
   rex::cvar::SetFlagByName("texture_cache_memory_limit_render_to_texture",
                            "64");
   // Below-720p internal resolution via the guest video mode. The
@@ -2046,6 +2103,15 @@ int RunAndroidApp(int argc, char** argv) {
     rex::cvar::SetFlagByName("video_mode_width", "854");
     rex::cvar::SetFlagByName("video_mode_height", "480");
   }
+  // Independent of launcher options, which are rewritten on startup.
+  const int vc17_rc = ::setenv("REHD_VC17_RASTER", "0", 1);
+  std::fprintf(stderr, "vc17: requested=guest env_rc=%d std140=1 index24=1 vs_bounds=1\n",
+               vc17_rc);
+  const int vc16_rc = ::setenv("REHD_VC16_IMAGE", "0", 1);
+  std::fprintf(stderr, "vc16: requested=ssbo env_rc=%d\n", vc16_rc);
+  const int vc15_rc = ::setenv("REHD_VC15_EDGE", "0", 1);
+  std::fprintf(stderr, "vc15: exp_fix=1 cube_mask=1 edge_requested=0 env_rc=%d\n",
+               vc15_rc);
   // Guest threads must NOT be pinned to host cores 0-5 (the little
   // A520 cluster on Exynos): SDK default already ignores affinities,
   // pin it so a stray rehd.toml cannot re-enable the pinning.
@@ -2074,8 +2140,8 @@ int RunAndroidApp(int argc, char** argv) {
   rex::cvar::SetFlagByName("nacho_beta1_skip_mirror_general", "true");  // vc9 vc7
   rex::cvar::SetFlagByName("nacho_beta1_skip_noflush", "true");  // vc9 vc7
   rex::cvar::SetFlagByName("nacho_alfa9_direct_tex_resolve", "true");  // vc9 vc7
-  std::fprintf(stderr, "vc11: requested keep_norm=%d vrs=%d texture_quality=%d skip_dump=%d skip_mirror_notex=%d clear_page_state=%d\n",
-               options.sys_norm16_keep, options.vrs, options.texture_quality,
+  std::fprintf(stderr, "vc13: rebind=1 fresh=0 env_rc=%d driver=%s requested keep_norm=%d vrs=%d texture_quality=%d skip_dump=%d skip_mirror_notex=%d clear_page_state=%d\n",
+               vc13_rc, options.vulkan_driver.c_str(), options.sys_norm16_keep, options.vrs, options.texture_quality,
                options.skip_dump, options.skip_mirror_notex, options.clear_page_state);
   // beta0.15.4: downscale interno 3/4, init-only, default off.
   rex::cvar::SetFlagByName("nacho_downscale_3_4",
@@ -2215,7 +2281,7 @@ Java_com_netherfiles_rehd_GameActivity_nativeSetPaths(JNIEnv* env, jclass,
     }
   }
   if (!value.empty()) {
-    std::snprintf(g_crash_path, sizeof(g_crash_path), "%s/rehd-crash.txt",
+    std::snprintf(g_crash_path, sizeof(g_crash_path), "%s/rehd-log.txt",
                   value.c_str());
     const int fd = ::open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {

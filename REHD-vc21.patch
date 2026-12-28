@@ -1,0 +1,320 @@
+diff --git a/android/app/src/main/assets/mansion/loading.js b/android/app/src/main/assets/mansion/loading.js
+index 7f91126..4c95b2f 100644
+--- a/android/app/src/main/assets/mansion/loading.js
++++ b/android/app/src/main/assets/mansion/loading.js
+@@ -1,10 +1,6 @@
+ 'use strict';
+-function loadingArt(stage,done,total,phase=0){
+- const known=total>0, percent=known?Math.min(1,Math.max(0,done/total)):0;
++function loadingArt(stage,sd=0,st=-1,pd=0,pt=-1,fd=0,ft=-1,td=0,tt=-1,valid=0){
+  const n=x=>x.toLocaleString('pt-BR');
+- const title=['Lendo arquivos','Compilando shaders','Criando pipelines'][stage];
+- const count=known?n(done)+' / '+n(total):done?n(done)+' encontrados':'Contando…';
+- const x=120+(known?0:phase*480), w=known?630*percent:150;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1536 709" width="1536" height="709" preserveAspectRatio="none" fill="#f5e2c1" font-family="serif">
+  <defs>
+  <linearGradient id="shade"><stop stop-color="#080305" stop-opacity=".5"/><stop offset=".45" stop-color="#070304" stop-opacity=".68"/><stop offset=".7" stop-opacity="0"/></linearGradient>
+@@ -17,17 +13,16 @@ function loadingArt(stage,done,total,phase=0){
+  ${Array.from({length:8},(_,i)=>`<g transform="rotate(${i*45})"><path d="M0 0L-6 -6L0 -${i%2?23:41}Z" fill="#dfbf8b"/><path d="M0 0L6 -6L0 -${i%2?23:41}Z"/></g>`).join('')}</g>
+  <text x="213" y="126" font-size="29" letter-spacing="4">RESIDENT EVIL</text>
+  <text x="216" y="154" font-size="16" letter-spacing="7" fill="#cdad81">HD REMASTER</text>
+- <text x="119" y="274" font-size="19" letter-spacing="4" fill="#d7b386">ETAPA  0${stage+1}  /  03</text>
+- <text x="116" y="351" font-size="62">${title}</text>
+- <g font-family="monospace" font-size="25">
+- <text x="120" y="419">${count}</text>
+- <text x="750" y="419" text-anchor="end">${known?Math.floor(done*100/total)+'%':''}</text></g>
+- <rect x="115" y="445" width="640" height="18" fill="#1c0a0c" stroke="#b8996d"/>
+- <path d="M95 454l9-6 9 6-9 6zM757 454l9-6 9 6-9 6z" fill="#dcb782"/>
+- <g id="runner" transform="translate(${x} 454)">
+- <rect y="-5" width="${w}" height="10" fill="url(#wine)"/>
+- <g transform="translate(${w} 0)"><circle r="22" fill="url(#glint)"/><path d="M-6 0L0 -7L6 0L0 7Z" fill="#fff2ca"/></g></g>
+- ${['Arquivos','Shaders','Pipelines'].map((s,i)=>`<g transform="translate(${129+i*233} 532)" fill="${i<=stage?'#f1dab6':'#bda992'}"><path d="M-8 0L0 -8L8 0L0 8Z" stroke="#cfa875" fill="${i===stage?'#ba1524':i<stage?'#dbbb83':'#211613'}"/><text x="22" y="8" font-size="25">${s}</text></g>`).join('')}
++ <text x="116" y="228" font-size="43">${['Lendo arquivos','Compilando shaders','Criando pipelines','Iniciando jogo'][stage]}</text>
++ ${[['Shaders · processados',sd,st],['Pipelines',pd,pt],['Efeitos · índice',fd,ft],['Texturas · índice',td,tt]].map(([label,a,b],i)=>{
++ const known=b>0, len=known?Math.round(620*Math.min(1,a/b)):0;
++ const value=known?n(a)+' / '+n(b):b===0?'0 encontrados':'…';
++ return `<g transform="translate(120 ${291+i*78})"><text font-size="25">${label}</text>
++ <text x="630" font-size="23" font-family="monospace" text-anchor="end">${value}</text>
++ <rect y="14" width="630" height="13" fill="#1c0a0c" stroke="#b8996d"/>
++ <rect x="5" y="17" width="${len}" height="7" fill="url(#wine)"/></g>`
++ }).join('')}
++ <text x="120" y="612" font-size="19" fill="#dbc19e">${stage===3 && valid>0?n(valid)+' shaders válidos   ·   '+n(pd)+' pipelines prontas':'Índice local de recursos · entradas verificadas'}</text>
+  </svg>`
+ }
+ if(typeof module!=='undefined')module.exports=loadingArt;
+@@ -35,22 +30,13 @@ else {
+  const panel=document.createElement('div');
+  panel.style.cssText='position:fixed;inset:0;z-index:100;background:#090504 url(key.webp) center/100% 100%;overflow:hidden';
+  panel.hidden=true;document.body.append(panel);
+- let last='',animation;
+- window.shaderProgress=(stage,done=0,total=0)=>{
+- if(![0,1,2].includes(stage))return;
+- total=Math.max(0,Math.floor(Number(total)||0));done=Math.max(0,Math.floor(Number(done)||0));
+- if(total)done=Math.min(done,total);
+- const id=[stage,done,total].join('/');
+- if(last===id)return;
+- const oldTime=animation?.currentTime||0;
+- animation?.cancel();animation=null;last=id;
+- panel.hidden=false;panel.innerHTML=loadingArt(stage,done,total);
+- const svg=panel.firstChild;svg.style.cssText='width:100%;height:100%';
+- const runner=panel.querySelector('#runner');
+- if(!total){
+- animation=runner.animate([{transform:'translate(120px,454px)'},{transform:'translate(600px,454px)'}],{duration:1300,direction:'alternate',iterations:Infinity,easing:'ease-in-out'});
+- animation.currentTime=oldTime
+- }else animation=runner.querySelector('circle').animate([{opacity:.35},{opacity:1}],{duration:750,iterations:Infinity,direction:'alternate'})
++ let closed=false,last='';
++ window.vc21Progress=(...args)=>{
++   if(closed||last===args.join('/'))return;
++   last=args.join('/'); panel.innerHTML=loadingArt(...args);
++   panel.querySelector('svg').style.cssText='width:100%;height:100%';
++   panel.hidden=false;
+  };
+- window.hideLoading=()=>{animation?.cancel();animation=null;panel.hidden=true;panel.replaceChildren();last=''};
++ window.shaderProgress=()=>window.vc21Progress(0,0,-1,0,-1,0,-1,0,-1,0);
++ window.hideLoading=()=>{closed=true;panel.hidden=true;panel.replaceChildren()};
+ }
+diff --git a/android/app/src/main/java/com/netherfiles/rehd/GameActivity.java b/android/app/src/main/java/com/netherfiles/rehd/GameActivity.java
+index a47dcdd..f1db65f 100644
+--- a/android/app/src/main/java/com/netherfiles/rehd/GameActivity.java
++++ b/android/app/src/main/java/com/netherfiles/rehd/GameActivity.java
+@@ -105,6 +105,10 @@ public final class GameActivity extends SDLActivity {
+             Diag.log("GameActivity.onCreate returned from SDLActivity");
+             installMansionHud();
+             installTelemetry();
++            vc21Index=new Vc21Index(gameDir);
++            Thread indexer=new Thread(vc21Index,"REHD-index");
++            indexer.setDaemon(true);
++            indexer.start();
+             installPrecompileScreen();
+         } catch (Throwable error) {
+             Diag.logThrowable("GameActivity.onCreate", error);
+@@ -293,47 +297,130 @@ public final class GameActivity extends SDLActivity {
+     // vc7: tela de carregamento Mansion (zip v2 do GPT) no lugar da
+     // nativa; contadores nativos reais, etapa por etapa:
+     // nativo 1 arquivos -> 0, 2 shaders -> 1, 3 pipelines -> 2.
+-    private long precompileStartMs;
+-    private long precompileLastStage = -1;
++    // vc21: inventory, never a boot dependency. Counts physical records,
++    // including distinct copies in separate packages. Do not read payloads.
++    private static final class Vc21Index implements Runnable {
++        final java.io.File root;
++        volatile boolean stop, counted;
++        volatile long fx, tex, fxTotal, texTotal;
++        int skipped;
++        final java.util.ArrayList<java.io.File> arcs = new java.util.ArrayList<>();
++        Vc21Index(String dir) { root = new java.io.File(dir, "nativeXenon"); }
++        void walk(java.io.File dir, int depth) {
++            if (stop || depth < 0) return;
++            java.io.File[] files = dir.listFiles();
++            if (files == null) { skipped++; return; }
++            for (java.io.File file : files) {
++                if (stop) return;
++                if (file.isDirectory()) { walk(file, depth-1); continue; }
++                String name = file.getName().toLowerCase(java.util.Locale.ROOT);
++                if (name.endsWith(".arc")) arcs.add(file);
++                else if (name.endsWith(".tex")) { texTotal++; if (file.length()>0) tex++; }
++                else if (name.endsWith(".efl") || name.endsWith(".efx")) {
++                    fxTotal++; if (file.length()>0) fx++;
++                }
++            }
++        }
++        void scan(java.io.File f, boolean verify) {
++            try (java.io.DataInputStream in = new java.io.DataInputStream(
++                    new java.io.BufferedInputStream(new java.io.FileInputStream(f)))) {
++                if (in.readInt()!=0x00435241 || in.readUnsignedShort()!=17) {
++                    if (!verify) skipped++;
++                    return;
++                }
++                int count = in.readUnsignedShort();
++                long end = 8L + 80L*count, bytes = f.length();
++                if (end>bytes) { if (!verify) skipped++; return; }
++                byte[] name = new byte[64];
++                for (int i=0; i<count && !stop; i++) {
++                    in.readFully(name);
++                    int type = in.readInt();
++                    long len = in.readInt() & 0xffffffffL;
++                    in.readInt();
++                    long offset = in.readInt() & 0xffffffffL;
++                    // MT class tags (~CRC32 of class name, low 31 bits).
++                    boolean isTex = type==0x241f5deb; // rTexture
++                    boolean isFx = type==0x196ad4e4 || type==0x6d5ae854 || type==0x276de8b7;
++                    if (!verify) {
++                        if (isTex) texTotal++;
++                        if (isFx) fxTotal++;
++                    } else if (len>0 && offset>=end && offset+len<=bytes) {
++                        if (isTex) tex++;
++                        if (isFx) fx++;
++                    }
++                }
++            } catch (java.io.IOException e) { skipped++; }
++        }
++        public void run() {
++            try {
++                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
++                walk(root, 12);
++                for (java.io.File f : arcs) { if (stop) return; scan(f,false); }
++                counted=true;
++                for (java.io.File f : arcs) { if (stop) return; scan(f,true); }
++                if (!stop) Diag.log("vc21: index fx="+fx+"/"+fxTotal+" tex="+tex+"/"+texTotal+" skipped="+skipped);
++            } catch (RuntimeException e) { Diag.logThrowable("vc21 index",e); }
++        }
++    }
++    private Vc21Index vc21Index;
++    private long vc21Base = -1;
++    private long vc21Last = -1;
++    private int vc21Advances;
++    private void vc21Close() {
++        if (vc21Index != null) vc21Index.stop=true;
++        if (mansionHud != null) mansionHud.hideLoading();
++    }
+     private boolean precompileDone;
+     private void installPrecompileScreen() {
+-        precompileStartMs = SystemClock.elapsedRealtime();
+         if (mansionHud != null) mansionHud.shaderProgress(0, 0, 0);
+         overlayHandler.post(this::updatePrecompile);
+     }
++    private long vc21Shaders, vc21Total=-1;
+     private void updatePrecompile() {
+-        if (precompileDone) return;
++        if (precompileDone || isDestroyed()) return;
+         try {
+-            long elapsed = SystemClock.elapsedRealtime() - precompileStartMs;
+-            long[] s = nativePrecompileStats();
+-            long state = s != null && s.length > 2 ? s[2] : 0;
+-            long stage = s != null && s.length > 6 ? s[3] : 0;
+-            long stageDone = s != null && s.length > 6 ? s[4] : 0;
+-            long stageTotal = s != null && s.length > 6 ? s[5] : 0;
+-            long stageExtra = s != null && s.length > 6 ? s[6] : 0;
+-            if (state == 2 || stage == 4 || elapsed > 3600000) {
+-                precompileDone = true;
+-                if (mansionHud != null) mansionHud.hideLoading();
+-                Diag.log("precompile screen done done=" + stageDone
+-                        + " total=" + stageTotal + " state=" + state
+-                        + " stage=" + stage);
+-                return;
++            long[] s=nativePrecompileStats();
++            long state=s!=null && s.length>=3?s[2]:0;
++            int stage=s!=null && s.length>=7?(int)s[3]:0;
++            long done=stage>0?s[4]:0, total=stage>0?s[5]:0, extra=stage>0?s[6]:0;
++            long frames=nativePresentCount();
++            if (frames>=0) {
++                if (vc21Base<0 || frames<vc21Last) { vc21Base=frames; vc21Advances=0; }
++                else if (frames>vc21Last) vc21Advances++;
++                vc21Last=frames;
++            }
++            if (stage==2) {
++                vc21Shaders=Math.max(vc21Shaders,Math.min(done,total));
++                vc21Total=total;
+             }
+-            if (stage != precompileLastStage) {
+-                precompileLastStage = stage;
+-                Diag.log("precompile stage=" + stage + " done=" + stageDone
+-                        + " total=" + stageTotal + " extra=" + stageExtra);
++            boolean terminal=stage>=4 || state==2;
++            boolean playing=vc21Base>=0 && frames-vc21Base>=4 && vc21Advances>=2
++                    && (stage==0 || (stage>=2 && total>0 && done>=total));
++            boolean joined=terminal || playing;
++            Vc21Index idx=vc21Index;
++            boolean counted=idx!=null && idx.counted;
++            if (mansionHud!=null) {
++                int page=joined?3:stage<2?0:stage==2?1:2;
++                long p=stage>=4?done:stage==3?Math.min(total,Math.max(done,extra)):0;
++                long shaderDone=stage>=3 && vc21Total>=0?vc21Total:vc21Shaders;
++                String args=page+","+shaderDone+","+vc21Total+","+p+","+(stage>=3?total:-1)
++                        +","+(counted?idx.fx:0)+","+(counted?idx.fxTotal:-1)
++                        +","+(counted?idx.tex:0)+","+(counted?idx.texTotal:-1)
++                        +","+(stage==4?extra:0);
++                mansionHud.evaluateJavascript("window.vc21Progress&&window.vc21Progress("+args+")",null);
+             }
+-            if (mansionHud != null) {
+-                int mansionStage = stage <= 1 ? 0 : stage == 2 ? 1 : 2;
+-                long done = stage <= 1 ? stageExtra : stageDone;
+-                mansionHud.shaderProgress(mansionStage, done, stageTotal);
++            if (joined) {
++                precompileDone=true;
++                Diag.log("vc21: close="+(terminal?"joined":"frames")+" stage="+stage+" frames="+frames);
++                overlayHandler.postDelayed(this::vc21Close,terminal?220:0);
++                overlayHandler.postDelayed(this::vc21Close,850);
++                return;
+             }
+-            overlayHandler.postDelayed(this::updatePrecompile, 100);
++            overlayHandler.postDelayed(this::updatePrecompile,80);
+         } catch (Throwable error) {
+-            Diag.logThrowable("precompileUpdate", error);
+-            precompileDone = true;
+-            if (mansionHud != null) mansionHud.hideLoading();
++            Diag.logThrowable("vc21 precompile",error);
++            precompileDone=true;
++            vc21Close();
+         }
+     }
+ 
+@@ -723,6 +810,7 @@ public final class GameActivity extends SDLActivity {
+ 
+     @Override
+     protected void onDestroy() {
++        if (vc21Index != null) vc21Index.stop=true;
+         overlayHandler.removeCallbacksAndMessages(null);
+         releaseMansionInput();
+         if (mansionHud != null) {
+diff --git a/tools/patch_rexglue.py b/tools/patch_rexglue.py
+index e1d03d8..42869ea 100644
+--- a/tools/patch_rexglue.py
++++ b/tools/patch_rexglue.py
+@@ -18936,6 +18936,48 @@ def patch_cache71(sdk: pathlib.Path) -> None:
+         ('  NachoSaveAndDestroyPipelineCaches();  // NACHO_VK_PIPELINE_CACHE\n  shader_storage_cache_root_.clear();', '  NachoSaveAndDestroyPipelineCaches();  // NACHO_VK_PIPELINE_CACHE\n  if (!shader_storage_cache_root_.empty())  // NACHO_CACHE71\n    NachoCache71Sync(shader_storage_cache_root_, false);\n  shader_storage_cache_root_.clear();'),
+     ], 'patch_cache71_pipeline_cache.cpp')
+ 
++def patch_rehd_vc21(sdk: pathlib.Path) -> None:
++    pc = sdk / "src/graphics/vulkan/pipeline_cache.cpp"
++    s = pc.read_text()
++    def add(key, body, after=False):
++        nonlocal s
++        if body in s:
++            return
++        if s.count(key) != 1:
++            raise SystemExit("vc21 anchor: " + key[:70])
++        s = s.replace(key, key+body if after else body+key)
++    add('  const char* vc20s_mode = ', '''  const bool vc21_arm = command_processor_.GetVulkanDevice()->properties().vendorID == 0x13B5u;
++''')
++    add('    unsigned nacho_threads = std::thread::hardware_concurrency();',
++        '\n    if (vc21_arm) nacho_threads = 2;  // vc21 bounded seed workers', True)
++    add('    creation_thread_count = std::min(creation_thread_count, pipeline_creations.size());',
++        '\n    if (vc21_arm) creation_thread_count = 1;  // vc21 serialized startup PSOs', True)
++    # Publish stage even when there is no work. Keep the VC19 ordering.
++    add('  // REHD_VC19_VARIANTS:', '''  nacho_stat_precompile_stage_done.store(0);
++  nacho_stat_precompile_stage_total.store(pipeline_stored_descriptions.size());
++  nacho_stat_precompile_stage_extra.store(0);
++  nacho_stat_precompile_stage.store(3);  // vc21: before argument preparation
++''')
++    # Every worker takes an index before attempting creation. Count completion
++    # once on scope exit even if creation returns false or throws.
++    add('        if (creation_index >= pipeline_creations.size()) {\n          break;\n        }', '''
++        struct Vc21Attempt {
++          ~Vc21Attempt() { nacho_stat_precompile_stage_extra.fetch_add(1); }
++        } vc21_attempt;
++''', True)
++    add('  rex::filesystem::TruncateStdioFile(\n      pipeline_storage_file_,', '''  // vc21: joined, including empty queues. Publish the terminal state last.
++  nacho_stat_precompile_stage_total.store(pipeline_stored_descriptions.size());
++  nacho_stat_precompile_stage_done.store(vc20s ? vc20s_ready : pipeline_creations.size());
++  nacho_stat_precompile_stage_extra.store(vc20s ? vc20s_defaults.load() : 0);
++  nacho_stat_precompile_stage.store(4);
++  nacho_stat_precompile_state.store(2);
++  REXGPU_INFO("vc21: joined=1 arm={} ready={} known={}", int(vc21_arm),
++              vc20s_ready, pipeline_stored_descriptions.size());
++''')
++    if s != pc.read_text():
++        pc.write_text(s)
++
++
+ def patch_rehd_vc20_shaders(sdk: pathlib.Path) -> None:
+     """Pretranslate every discovered VS/PS and replay all recorded graphics states."""
+     pc = sdk / "src/graphics/vulkan/pipeline_cache.cpp"
+@@ -19940,6 +19982,7 @@ def main() -> int:
+     patch_rehd_vc18(sdk)
+     patch_rehd_vc19(sdk)
+     patch_rehd_vc20_shaders(sdk)
++    patch_rehd_vc21(sdk)
+     # Generated code lives in <repo>/generated/default. CMake runs this
+     # script with the repo root as cwd; when run by hand from elsewhere,
+     # fall back to the SDK's parent (rexglue-sdk/ sits in the repo root).

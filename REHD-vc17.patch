@@ -1,0 +1,152 @@
+diff --git a/android/app/src/main/cpp/main.cpp b/android/app/src/main/cpp/main.cpp
+index ce4b924..bbcf088 100644
+--- a/android/app/src/main/cpp/main.cpp
++++ b/android/app/src/main/cpp/main.cpp
+@@ -2050,6 +2050,12 @@ int RunAndroidApp(int argc, char** argv) {
+     rex::cvar::SetFlagByName("video_mode_height", "480");
+   }
+   // Independent of launcher options, which are rewritten on startup.
++  std::error_code vc17_ec;
++  const bool vc17_alt = !game_data.empty() && std::filesystem::is_regular_file(
++      std::filesystem::path(game_data) / "rehd-vc17-fallback.txt", vc17_ec);
++  const int vc17_rc = ::setenv("REHD_VC17_RASTER", vc17_alt ? "1" : "0", 1);
++  std::fprintf(stderr, "vc17: requested=%s env_rc=%d std140=1 index24=1 vs_bounds=1\n",
++               vc17_alt ? "raster" : "guest", vc17_rc);
+   std::error_code vc16_ec;
+   const bool vc16_image = !game_data.empty() && std::filesystem::is_regular_file(
+       std::filesystem::path(game_data) / "rehd-vc16-fallback.txt", vc16_ec);
+diff --git a/tools/patch_rexglue.py b/tools/patch_rexglue.py
+index 692b3d1..d345dd8 100644
+--- a/tools/patch_rexglue.py
++++ b/tools/patch_rexglue.py
+@@ -18936,6 +18936,122 @@ def patch_cache71(sdk: pathlib.Path) -> None:
+         ('  NachoSaveAndDestroyPipelineCaches();  // NACHO_VK_PIPELINE_CACHE\n  shader_storage_cache_root_.clear();', '  NachoSaveAndDestroyPipelineCaches();  // NACHO_VK_PIPELINE_CACHE\n  if (!shader_storage_cache_root_.empty())  // NACHO_CACHE71\n    NachoCache71Sync(shader_storage_cache_root_, false);\n  shader_storage_cache_root_.clear();'),
+     ], 'patch_cache71_pipeline_cache.cpp')
+ 
++def patch_rehd_vc17(sdk: pathlib.Path) -> None:
++    """Match the declared uniform layout and guest index width on Vulkan."""
++    g = sdk / "src/graphics"
++    h = sdk / "include/rex/graphics/pipeline/shader/spirv_translator.h"
++    vs = g / "pipeline/shader/spirv_translator.cpp"
++    cp = g / "vulkan/command_processor.cpp"
++    pipe = g / "vulkan/pipeline_cache.cpp"
++    files = {p: p.read_text() for p in (h, vs, cp, pipe)}
++
++    def change(p, old, new):
++        if files[p].count(new) == 1:
++            return
++        if files[p].count(old) != 1:
++            raise SystemExit(f"vc17: unexpected SDK anchor in {p}: {old[:64]!r}")
++        files[p] = files[p].replace(old, new, 1)
++
++    # All SPIR-V decorations, GS and tessellation helpers use offsetof.
++    # Keep member ordinals, array strides and the descriptor layout intact.
++    # Fill the four-byte hole before the planes with the scalar that used
++    # to follow point_screen_diameter_to_ndc_radius. Keep every later offset.
++    change(h, """    uint32_t compute_memexport_vertex_count;
++    float user_clip_planes[6][4];""",
++           """    uint32_t compute_memexport_vertex_count;
++    uint32_t textures_resolution_scaled;  // REHD_VC17_STD140: one bit per fetch.
++    alignas(16) float user_clip_planes[6][4];""")
++    old = """    // One bit per texture fetch constant indicating that it references a
++    // draw-resolution-scaled texture.
++    uint32_t textures_resolution_scaled;
++"""
++    if old in files[h]:
++        files[h] = files[h].replace(old, "", 1)
++    if files[h].count("uint32_t textures_resolution_scaled;") != 1:
++        raise SystemExit("vc17: unexpected scaled texture field")
++    anchor = "  const SystemConstant system_constants[] = {"
++    change(vs, anchor, """  // REHD_VC17_LAYOUT: reject drift between the CPU block and the VS.
++  static_assert(offsetof(SystemConstants, textures_resolution_scaled) == 28);
++  static_assert(offsetof(SystemConstants, user_clip_planes) == 32);
++  static_assert(offsetof(SystemConstants, ndc_scale) == 128);
++  static_assert(offsetof(SystemConstants, ndc_offset) == 144);
++  static_assert(offsetof(SystemConstants, texture_swizzled_signs) == 176);
++  static_assert(offsetof(SystemConstants, texture_swizzles) % 16 == 0);
++  static_assert(offsetof(SystemConstants, color_exp_bias) % 16 == 0);
++  static_assert(offsetof(SystemConstants, edram_rt_keep_mask) % 16 == 0);
++  static_assert(sizeof(SystemConstants) == 512);
++""" + anchor)
++    change(cp, """  auto vgt_max_vtx_indx = regs.Get<uint32_t>(XE_GPU_REG_VGT_MAX_VTX_INDX);
++  auto vgt_min_vtx_indx = regs.Get<uint32_t>(XE_GPU_REG_VGT_MIN_VTX_INDX);""",
++           """  // REHD_VC17_INDEX: same 24-bit domain as the post-base VS index.
++  const uint32_t vgt_max_vtx_indx = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
++  const uint32_t vgt_min_vtx_indx = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;""")
++
++    # Dynamic constant references use the complete 256-entry map. Inactive
++    # influences may still execute a relative read. Avoid invalid UBO access
++    # before a later multiply by zero. Leave static packed indices untouched.
++    anchor = "  spv::Id vec4_pointer = spv::NoResult;\n  switch (operand.storage_source) {"
++    change(vs, anchor, r"""  spv::Id vc17_valid = spv::NoResult;
++  if (is_vertex_shader() && operand.storage_source == InstructionStorageSource::kConstantFloat &&
++      operand.storage_addressing_mode != InstructionStorageAddressingMode::kAbsolute) {
++    const auto& map = current_shader().constant_register_map();
++    // Signed negative indices also fail the unsigned comparison.
++    vc17_valid = builder_->createBinOp(spv::OpULessThan, type_bool_,
++        builder_->createUnaryOp(spv::OpBitcast, type_uint_, index),
++        builder_->makeUintConstant(map.float_count));
++    index = builder_->createTriOp(spv::OpSelect, type_int_, vc17_valid, index, const_int_0_);
++  }
++""" + anchor)
++    change(vs, "  return builder_->createLoad(vec4_pointer, spv::NoPrecision);",
++           """  spv::Id loaded = builder_->createLoad(vec4_pointer, spv::NoPrecision);
++  if (vc17_valid != spv::NoResult) {
++    loaded = builder_->createTriOp(spv::OpSelect, type_float4_,
++        builder_->smearScalar(spv::NoPrecision, vc17_valid, type_bool4_), loaded, const_float4_0_);
++  }
++  return loaded;""")
++    change(pipe, "#include <cstdint>\n", "#include <cstdlib>  // REHD_VC17\n#include <cstdint>\n")
++    anchor = "    description_out.front_face_clockwise = pa_su_sc_mode_cntl.face != 0;"
++    change(pipe, anchor, anchor + r"""
++    // REHD_VC17_RASTER: include overrides in the pipeline key before lookup.
++    // Match the observed full-view passes, including depth-only partners.
++    // No change to shadow subrects, index restart, viewport or depth compare.
++    const auto& vc17_vs = static_cast<const VulkanShader&>(vertex_shader->shader());
++    if (!tessellated && geometry_shader == PipelineGeometryShader::kNone &&
++        primitive_topology == PipelinePrimitiveTopology::kTriangleList &&
++        !description_out.primitive_restart && !cull_front && cull_back &&
++        !regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable &&
++        normalized_depth_control.z_enable && normalized_depth_control.z_write_enable &&
++        normalized_depth_control.zfunc == xenos::CompareFunction::kGreaterEqual &&
++        (vc17_vs.constant_register_map().vertex_fetch_bitmap[2] & (1u << 31)) &&
++        (vc17_vs.GetUsedTextureMaskAfterTranslation() & (1u << 16)) &&
++        regs.GetTextureFetch(16).format == xenos::TextureFormat::k_32_32_32_32_FLOAT) {
++      draw_util::Scissor area;
++      draw_util::GetScissor(regs, area);
++      if (!area.offset[0] && !area.offset[1] &&
++          ((area.extent[0] == 1280 && area.extent[1] == 960) ||
++           (area.extent[0] == 640 && area.extent[1] == 480))) {
++        static const bool alternate = [] {
++          const char* p = std::getenv("REHD_VC17_RASTER");
++          return p && p[0] == '1' && !p[1];
++        }();
++        if (alternate) {
++          description_out.cull_back = 0;
++          description_out.depth_clamp_enable = device_properties.depthClamp ? 1 : 0;
++        }
++        static const bool marked = [&] {
++          REXGPU_INFO("vc17: pipeline route={} cull_back={} depth_clamp={} z=ge_write",
++                      alternate ? "raster" : "guest", unsigned(description_out.cull_back),
++                      unsigned(description_out.depth_clamp_enable));
++          return true;
++        }();
++        (void)marked;
++      }
++    }""")
++    for p, s in files.items():
++        if p.read_text() != s:
++            p.write_text(s)
++
++
+ def patch_rehd_vc16(sdk: pathlib.Path) -> None:
+     """VC16: bounded VS reads for the observed linear float4 table."""
+     graphics = sdk / "src/graphics"
+@@ -19517,6 +19633,7 @@ def main() -> int:
+     patch_rehd_vc12(sdk)
+     patch_rehd_vc13(sdk)
+     patch_rehd_vc16(sdk)
++    patch_rehd_vc17(sdk)
+     # Generated code lives in <repo>/generated/default. CMake runs this
+     # script with the repo root as cwd; when run by hand from elsewhere,
+     # fall back to the SDK's parent (rexglue-sdk/ sits in the repo root).

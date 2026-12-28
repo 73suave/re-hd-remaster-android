@@ -1,0 +1,220 @@
+diff --git a/android/app/src/main/cpp/main.cpp b/android/app/src/main/cpp/main.cpp
+index 539462c..11e54b4 100644
+--- a/android/app/src/main/cpp/main.cpp
++++ b/android/app/src/main/cpp/main.cpp
+@@ -2033,8 +2033,16 @@ int RunAndroidApp(int argc, char** argv) {
+   rex::cvar::SetFlagByName("present_render_pass_clear", "false");
+   rex::cvar::SetFlagByName("native_2x_msaa",
+                            options.msaa2x ? "true" : "false");
++  // REHD_VC19: keep the startup worker pool in both modes. The fallback
++  // disables runtime placeholders only, without editing launcher preferences.
++  std::error_code vc19_ec;
++  const bool vc19_sync = !game_data.empty() && std::filesystem::is_regular_file(
++      std::filesystem::path(game_data) / "rehd-vc19-fallback.txt", vc19_ec);
++  const bool vc19_async = options.async_shaders && !vc19_sync;
++  std::fprintf(stderr, "vc19: route=%s texture_soft_seconds=%d\n",
++               vc19_async ? "critical" : "sync", options.raid_light ? 120 : 180);
+   rex::cvar::SetFlagByName("async_shader_compilation",
+-                           options.async_shaders ? "true" : "false");
++                           vc19_async ? "true" : "false");
+   // Beta0.15.3: Raid leve baixa o teto do cache de textura
+   // (menos pressao de memoria/zRAM; log cap30 vmswap 536 MB).
+   rex::cvar::SetFlagByName("texture_cache_memory_limit_soft",
+@@ -2042,7 +2050,7 @@ int RunAndroidApp(int argc, char** argv) {
+   rex::cvar::SetFlagByName("texture_cache_memory_limit_hard",
+                            options.raid_light ? "768" : "1536");
+   rex::cvar::SetFlagByName("texture_cache_memory_limit_soft_lifetime",
+-                           "120");
++                           options.raid_light ? "120" : "180");
+   rex::cvar::SetFlagByName("texture_cache_memory_limit_render_to_texture",
+                            "64");
+   // Below-720p internal resolution via the guest video mode. The
+diff --git a/tools/patch_rexglue.py b/tools/patch_rexglue.py
+index b0c8e72..b7c04a6 100644
+--- a/tools/patch_rexglue.py
++++ b/tools/patch_rexglue.py
+@@ -18936,6 +18936,176 @@ def patch_cache71(sdk: pathlib.Path) -> None:
+         ('  NachoSaveAndDestroyPipelineCaches();  // NACHO_VK_PIPELINE_CACHE\n  shader_storage_cache_root_.clear();', '  NachoSaveAndDestroyPipelineCaches();  // NACHO_VK_PIPELINE_CACHE\n  if (!shader_storage_cache_root_.empty())  // NACHO_CACHE71\n    NachoCache71Sync(shader_storage_cache_root_, false);\n  shader_storage_cache_root_.clear();'),
+     ], 'patch_cache71_pipeline_cache.cpp')
+ 
++def patch_rehd_vc19(sdk: pathlib.Path) -> None:
++    """Replay actual PSOs and keep visibility-critical draws off placeholders."""
++    pc = sdk / "src/graphics/vulkan/pipeline_cache.cpp"
++    h = sdk / "include/rex/graphics/vulkan/pipeline_cache.h"
++    files = {p: p.read_text() for p in (pc, h)}
++
++    def change(p, old, new):
++        if files[p].count(new) == 1:
++            return
++        if files[p].count(old) != 1:
++            raise SystemExit(f"vc19: unexpected SDK anchor in {p}: {old[:65]!r}")
++        files[p] = files[p].replace(old, new, 1)
++
++    field = "  FILE* pipeline_storage_file_ = nullptr;"
++    change(h, field, field + "\n  FILE* vc19_journal_ = nullptr;  // REHD_VC19")
++    # Separate from the legacy shared backup. Keep native truncation independent
++    # of recovered records. Validate before scheduling any shader translations.
++    anchor = "  // Initialize the Xenos shader storage stream."
++    change(pc, anchor, r"""  // REHD_VC19_READ
++  const size_t vc19_native = pipeline_stored_descriptions.size();
++  const auto vc19_path = cache_root / fmt::format(
++      "vc19-{:08X}-{}-{:08X}-{}.pso", title_id, pipeline_storage_magic_api,
++      pipeline_storage_version_swapped, sizeof(PipelineStoredDescription));
++  std::set<uint64_t> vc19_seen;
++  size_t vc19_unique = 0;
++  for (size_t i = 0; i < vc19_native; ++i) {
++    const auto& rec = pipeline_stored_descriptions[i];
++    if (!vc19_seen.insert(rec.description_hash).second) continue;
++    if (i != vc19_unique) pipeline_stored_descriptions[vc19_unique] = rec;
++    ++vc19_unique;
++  }
++  pipeline_stored_descriptions.resize(vc19_unique);
++  bool vc19_can_save = true;
++  if (FILE* in = rex::filesystem::OpenFile(vc19_path, "rb")) {
++    PipelineStoredDescription rec{};
++    while (fread(&rec, sizeof(rec), 1, in) == 1) {
++      const auto& d = rec.description;
++      if (rec.description_hash != d.GetHash() || !ArePipelineRequirementsMet(d) ||
++          !vc19_seen.insert(rec.description_hash).second) continue;
++      pipeline_stored_descriptions.push_back(rec);
++      shader_translations_needed.emplace(d.vertex_shader_hash, d.vertex_shader_modification);
++      if (d.pixel_shader_hash) {
++        shader_translations_needed.emplace(d.pixel_shader_hash, d.pixel_shader_modification);
++      }
++    }
++    vc19_can_save = !ferror(in);
++    fclose(in);
++  } else {
++    std::error_code ec;
++    vc19_can_save = !std::filesystem::exists(vc19_path, ec) && !ec;
++  }
++  REXGPU_INFO("vc19: native={} recovered={} unique={}", vc19_native,
++              pipeline_stored_descriptions.size() - vc19_unique, pipeline_stored_descriptions.size());
++
++""" + anchor)
++    # A persistent counter is insufficient when the guest shader stream is empty.
++    marker = "  if (!nacho_skip_pretranslate) {\n    nacho_stat_precompile_total.store(0);"
++    if marker in files[pc]:
++        change(pc, marker, """  if (nacho_skip_pretranslate && shaders_.empty() && !shader_translations_needed.empty()) {
++    nacho_skip_pretranslate = false;  // REHD_VC19_RESEED
++    REXGPU_INFO("vc19: reseed missing shader stream");
++  }
++""" + marker)
++    # Some REHD revisions have the vc6 translation loop only in the marker
++    # branch. Ensure *all* real variants exist even if only the marker survived.
++    extra = ", false" if "bool create_shader_module" in files[h] else ""
++    anchor = "  std::vector<PipelineCreationArguments> pipeline_creations;"
++    change(pc, anchor, r"""  // REHD_VC19_VARIANTS: never translate an already prepared variant twice.
++  for (const auto& variant : shader_translations_needed) {
++    auto it = shaders_.find(variant.first);
++    if (it == shaders_.end()) continue;
++    auto* shader = it->second;
++    if (!shader->is_ucode_analyzed()) shader->AnalyzeUcode(ucode_disasm_buffer_);
++    bool fresh = false;
++    auto* tr = static_cast<VulkanShader::VulkanTranslation*>(
++        shader->GetOrCreateTranslation(variant.second, &fresh));
++    if (fresh && !TranslateAnalyzedShader(*shader_translator_, *tr@module@)) {
++      shader->DestroyTranslation(variant.second);
++    }
++  }
++""".replace("@module@", extra) + anchor)
++    anchor = "    pipeline_creations.push_back(creation_arguments);\n  }"
++    change(pc, anchor, anchor + r"""
++  // Feed character and scene-depth PSOs to the existing blocking pool first.
++  auto vc19_important = [](const PipelineCreationArguments& a) {
++    return (static_cast<const VulkanShader&>(a.vertex_shader->shader())
++                .GetUsedTextureMaskAfterTranslation() & (1u << 16)) ||
++           (a.pixel_shader && a.pixel_shader->shader().writes_depth());
++  };
++  const auto vc19_end = std::stable_partition(
++      pipeline_creations.begin(), pipeline_creations.end(), vc19_important);
++  REXGPU_INFO("vc19: warm={} priority={}", pipeline_creations.size(),
++              size_t(vc19_end - pipeline_creations.begin()));""")
++    change(pc, "sizeof(PipelineStoredDescription) * pipeline_stored_descriptions.size()));",
++           "sizeof(PipelineStoredDescription) * vc19_native));")
++    change(pc, "  if (pipeline_stored_descriptions.empty()) {",
++           "  if (!vc19_native) {  // REHD_VC19_NATIVE")
++    anchor = "  // Start the storage writing thread."
++    change(pc, anchor, r"""  // REHD_VC19_SNAPSHOT: compact using a sibling temporary file, then append
++  // directly from the storage worker. No need to wait for Android shutdown.
++  if (fflush(pipeline_storage_file_) != 0 || fflush(shader_storage_file_) != 0) {
++    REXGPU_WARN("vc19: native header flush failed");
++  }
++  if (vc19_can_save) {
++    auto tmp = vc19_path;
++    tmp += ".tmp";
++    if (FILE* out = rex::filesystem::OpenFile(tmp, "wb")) {
++      const auto n = pipeline_stored_descriptions.size();
++      bool ok = !n || fwrite(pipeline_stored_descriptions.data(),
++                             sizeof(PipelineStoredDescription), n, out) == n;
++      ok = fclose(out) == 0 && ok;
++      std::error_code ec;
++      if (ok) std::filesystem::rename(tmp, vc19_path, ec);
++      if (ok && !ec) vc19_journal_ = rex::filesystem::OpenFile(vc19_path, "ab");
++      else std::filesystem::remove(tmp, ec);
++    }
++  }
++  if (!vc19_journal_) REXGPU_WARN("vc19: journal unavailable, native storage only");
++
++""" + anchor)
++    # Join before closing. On Android a normal exit must drain both queues.
++    anchor = "  storage_write_shader_queue_.clear();"
++    change(pc, anchor, """  if (vc19_journal_) {
++    fclose(vc19_journal_);
++    vc19_journal_ = nullptr;
++  }
++""" + anchor)
++    change(pc, "      if (storage_write_thread_shutdown_) {\n        return;\n      }",
++           """      if (storage_write_thread_shutdown_ && storage_write_shader_queue_.empty() &&
++          storage_write_pipeline_queue_.empty()) {
++        return;
++      }""")
++    anchor = "      fflush(shader_storage_file_);  // NACHO_PRECOMPILE\n    }"
++    change(pc, anchor, anchor + r"""
++    if (write_pipeline && vc19_journal_) {
++      if (fwrite(&pipeline_description, sizeof(pipeline_description), 1, vc19_journal_) != 1 ||
++          fflush(vc19_journal_) != 0) {
++        REXGPU_WARN("vc19: journal write failed, native storage only");
++        fclose(vc19_journal_);
++        vc19_journal_ = nullptr;
++      } else {
++        static const bool announced = [] {
++          REXGPU_INFO("vc19: journal first_record_flushed=1");
++          return true;
++        }();
++        (void)announced;
++      }
++    }""")
++    # A placeholder causes IssueDraw to return without drawing. Only wait on
++    # a real cache miss, before inserting the placeholder into the pipeline map.
++    anchor = "  bool queued_async_creation = false;"
++    change(pc, anchor, r"""  // REHD_VC19_MISS
++  if (use_async &&
++      ((static_cast<const VulkanShader&>(vertex_shader->shader())
++            .GetUsedTextureMaskAfterTranslation() & (1u << 16)) ||
++       (pixel_shader && pixel_shader->shader().writes_depth()) ||
++       normalized_depth_control.z_write_enable)) {
++    use_async = false;
++    static const bool announced = [] {
++      REXGPU_INFO("vc19: critical_miss real_pipeline=1");
++      return true;
++    }();
++    (void)announced;
++  }
++""" + anchor)
++    for p, data in files.items():
++        if data != p.read_text():
++            p.write_text(data)
++
++
+ def patch_rehd_vc18(sdk: pathlib.Path) -> None:
+     """Match explicit pixel depth to the Vulkan D24FS8 viewport representation."""
+     graphics = sdk / "src/graphics"
+@@ -19701,6 +19871,7 @@ def main() -> int:
+     patch_rehd_vc16(sdk)
+     patch_rehd_vc17(sdk)
+     patch_rehd_vc18(sdk)
++    patch_rehd_vc19(sdk)
+     # Generated code lives in <repo>/generated/default. CMake runs this
+     # script with the repo root as cwd; when run by hand from elsewhere,
+     # fall back to the SDK's parent (rexglue-sdk/ sits in the repo root).

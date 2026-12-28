@@ -1,0 +1,107 @@
+diff --git a/android/app/src/main/cpp/main.cpp b/android/app/src/main/cpp/main.cpp
+index 35b54c2..ff3f25f 100644
+--- a/android/app/src/main/cpp/main.cpp
++++ b/android/app/src/main/cpp/main.cpp
+@@ -1899,6 +1899,12 @@ int RunAndroidApp(int argc, char** argv) {
+   (void)remaining;
+   rex::cvar::ApplyEnvironment();
+ 
++  // Separate file so the launcher can regenerate rehd-options.txt safely.
++  std::error_code vc13_ec;
++  const bool vc13_fresh = !game_data.empty() && std::filesystem::is_regular_file(
++      std::filesystem::path(game_data) / "rehd-vc13-fallback.txt", vc13_ec);
++  const int vc13_rc = ::setenv("REHD_VC13_FRESH", vc13_fresh ? "1" : "0", 1);
++
+   // Keep a log next to the game so a phone-only test can still be debugged.
+   // Archive the previous run's log first so each launch starts a fresh
+   // rehd-log.txt instead of appending to (and rotating) the old one.
+@@ -2071,8 +2077,8 @@ int RunAndroidApp(int argc, char** argv) {
+   rex::cvar::SetFlagByName("nacho_beta1_skip_mirror_general", "true");  // vc9 vc7
+   rex::cvar::SetFlagByName("nacho_beta1_skip_noflush", "true");  // vc9 vc7
+   rex::cvar::SetFlagByName("nacho_alfa9_direct_tex_resolve", "true");  // vc9 vc7
+-  std::fprintf(stderr, "vc12: trace=off driver=%s requested keep_norm=%d vrs=%d texture_quality=%d skip_dump=%d skip_mirror_notex=%d clear_page_state=%d\n",
+-               options.vulkan_driver.c_str(), options.sys_norm16_keep, options.vrs, options.texture_quality,
++  std::fprintf(stderr, "vc13: rebind=1 fresh=%d env_rc=%d driver=%s requested keep_norm=%d vrs=%d texture_quality=%d skip_dump=%d skip_mirror_notex=%d clear_page_state=%d\n",
++               int(vc13_fresh), vc13_rc, options.vulkan_driver.c_str(), options.sys_norm16_keep, options.vrs, options.texture_quality,
+                options.skip_dump, options.skip_mirror_notex, options.clear_page_state);
+   // beta0.15.4: downscale interno 3/4, init-only, default off.
+   rex::cvar::SetFlagByName("nacho_downscale_3_4",
+diff --git a/tools/patch_rexglue.py b/tools/patch_rexglue.py
+index 655c0df..5b41a18 100644
+--- a/tools/patch_rexglue.py
++++ b/tools/patch_rexglue.py
+@@ -19133,6 +19133,66 @@ static inline bool RehdSample(unsigned long long f) {
+ ''')
+ 
+ 
++def patch_rehd_vc13(sdk: pathlib.Path) -> None:
++    """Reuse descriptor contents without assuming command buffer state."""
++    path = sdk / "src/graphics/vulkan/command_processor.cpp"
++    data = original = path.read_text()
++
++    def edit(old, new):
++        nonlocal data
++        if data.count(new) == 1:
++            return
++        if data.count(old) != 1:
++            raise SystemExit(f"vc13: unexpected SDK anchor {old[:90]!r}")
++        data = data.replace(old, new, 1)
++
++    edit('#include <algorithm>\n', '#include <cstdlib>  // REHD_VC13\n#include <algorithm>\n')
++    # The pinned SDK computes the compatible prefix, but never applies it.
++    suffix = """    } else {
++      // No or unknown pipeline layout previously bound - all bindings are in an
++"""
++    edit(suffix, """      // REHD_VC13_LAYOUT: sets at and after the first mismatch need binding.
++      if (descriptor_sets_kept < 32) {
++        current_graphics_descriptor_sets_bound_up_to_date_ &=
++            (UINT32_C(1) << descriptor_sets_kept) - 1;
++      }
++""" + suffix)
++    anchor = '  // Write the new constant buffers.\n'
++    edit(anchor, r"""  // REHD_VC13_FRESH: optional fallback for the captured float4 texture path.
++  static const bool vc13_fallback = [] {
++    const char* value = std::getenv("REHD_VC13_FRESH");
++    return value && value[0] == '1' && !value[1];
++  }();
++  const bool vc13_fresh = vc13_fallback &&
++      ((vertex_shader->GetUsedTextureMaskAfterTranslation() |
++        (pixel_shader ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0u)) &
++       (UINT32_C(1) << 16)) &&
++      regs.GetTextureFetch(16).format == xenos::TextureFormat::k_32_32_32_32_FLOAT;
++  if (vc13_fresh) {
++    current_constant_buffers_up_to_date_ = 0;
++    static thread_local bool announced = false;
++    if (!announced) {
++      announced = true;
++      REXGPU_INFO("vc13: fresh slot=16 fmt=38 constants=1 textures=1");
++    }
++  }
++""" + anchor)
++    edit('  if (nacho_descriptor_reuse.load(std::memory_order_relaxed) &&\n',
++         '  if (!vc13_fresh && nacho_descriptor_reuse.load(std::memory_order_relaxed) &&\n')
++    edit('    current_graphics_descriptor_sets_bound_up_to_date_ |= nacho_desc_bits;\n',
++         r"""    // REHD_VC13_REBIND: UpdateBindings has already cleared these bits.
++    // A cache hit skips vkUpdateDescriptorSets only. The normal bind loop
++    // must still enqueue the cached sets on the current command buffer.
++    static thread_local bool announced_rebind = false;
++    if (!announced_rebind) {
++      announced_rebind = true;
++      REXGPU_INFO("vc13: descriptor_hit rebind=1");
++    }
++""")
++    if data != original:
++        path.write_text(data)
++
++
+ def main() -> int:
+     args = [a for a in sys.argv[1:] if a != "--from-cmake"]
+     from_cmake = "--from-cmake" in sys.argv[1:]
+@@ -19218,6 +19278,7 @@ def main() -> int:
+     patch_sysfmt70(sdk)
+     patch_cache71(sdk)
+     patch_rehd_vc12(sdk)
++    patch_rehd_vc13(sdk)
+     # Generated code lives in <repo>/generated/default. CMake runs this
+     # script with the repo root as cwd; when run by hand from elsewhere,
+     # fall back to the SDK's parent (rexglue-sdk/ sits in the repo root).

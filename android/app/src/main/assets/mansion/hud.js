@@ -1,25 +1,6 @@
 'use strict';
 const overlay=$('#overlay'),bar=$('aside'),pads={},touches=new Map();
-const icons={
- eye:'M2 12Q12 -2 22 12Q12 26 2 12Z M16 12a4 4 0 1 1-8 0a4 4 0 1 1 8 0',
- pause:'M8 5v14M16 5v14',map:'M2 6l7-3 7 3 6-3v15l-6 3-7-3-7 3zM9 3v15M16 6v15',
- w1:'M2 6h20v5H10l-3 9H2l3-10H2zM9 14h5v-3',
- w2:'M1 15l8-5h14M2 15v4l9-6h9M10 10v3',
- w3:'M1 9h16v2h6M2 14l5-3h10M9 11l-2 7M13 11l3 6h3l-3-6',
- w4:'M3 7h18v6H9l-3 6H2l3-8H3zM14 7v6M18 7v6',
- heal:'M9 3h6v6h6v6h-6v6H9v-6H3V9h6z',
- light:'M3 18l10-10 1-4 6 6-4 1L6 21zM18 4l3-2M21 7h2',
- swap:'M3 8h18l-5-5M21 16H3l5 5',
- knife:'M3 21L13 8l3 3zM11 6l7 7M15 9l6-6',
- bomb:'M9 8V3h8l4 6M15 8V3M6 9Q0 21 12 22Q24 21 18 9ZM5 15h14M12 10v11',
- reload:'M21 12a9 9 0 1 1-3-7l-1-4M18 5h-6M9 10v6M13 10v6',
- aim:'M20 12a8 8 0 1 1-16 0a8 8 0 1 1 16 0M12 1v7M12 16v7M1 12h7M16 12h7',
- fire:'M8 21V10Q8 5 12 2Q16 5 16 10v11zM8 17h8M8 11h8',
- action:'M8 21l-6-9q0-3 5 1V5q1-3 3 0v6-9q2-2 3 0v9-7q2-2 3 0v8-5q2-2 3 0v9l-3 5z',
- run:'M15 4a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0M5 9l4-3 5 2-5 6 6 1-2 7M14 8l2 4 5-2M9 14l-6 6',
- crouch:'M16 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0M14 8l-7 6 8 1-2 6h5M7 14l-4 6M12 10l5 3 5-3'};
-icons.dodge=icons.run+'M1 8Q4 1 12 2';icons.combo=icons.aim+'M10 14l9-9';
-const defaults={fps:[16,6,6],eye:[70,7,11],pause:[85,7,11],map:[95,7,11],
+const defaults={fps:[16,6,6.5],eye:[70,7,11],pause:[85,7,11],map:[95,7,11],
  w1:[5,17,10],w2:[11,17,10],w3:[17,17,10],w4:[23,17,10],
  stick:[11,73,32],run:[24,68,12],crouch:[24,85,12],
  light:[85,29,11],heal:[95,29,11],bomb:[85,41,11],swap:[95,41,11],knife:[85,53,11],dodge:[95,53,11],reload:[85,65,11],combo:[95,65,11],aim:[76,84,14],action:[85,84,14],fire:[95,84,17]};
@@ -28,12 +9,12 @@ let layout=Object.assign(clone(defaults),read('layout',{})),hidden=read('hidden'
 const clamp=(x,l,h)=>Math.min(h,Math.max(l,x));
 function arrange(){
  for(const [k,b] of Object.entries(pads)){
- const [x,y,s]=layout[k],h=Math.min(innerHeight*s/100,innerWidth*(k==='fps'?.108:.5)),w=k==='fps'?h*8:h;
+ const [x,y,s]=layout[k],h=Math.min(innerHeight*s/100,innerWidth*(k==='fps'?.108:.5)),w=k==='fps'?h*9:h;
  Object.assign(b.style,{width:w+'px',height:h+'px',left:clamp(innerWidth*x/100,w/2,innerWidth-w/2)+'px',top:clamp(innerHeight*y/100,h/2,innerHeight-h/2)+'px',fontSize:h*.4+'px',zIndex:k==='eye'?3:editing&&selected===k?2:1});
  b.hidden=k==='fps'?!cfg.fps:!editing&&k!=='eye'&&(hidden||autoHidden||!cfg.hud);
  b.classList.toggle('selected',editing&&selected===k)}
  pads.eye.style.opacity=hidden&&!editing?.55:1;
- pads.eye.querySelector('.slash').style.display=hidden?'':'none'
+ pads.eye.classList.toggle('closed',hidden&&!editing)
 }
 function emit(k,v){if(native)native.event('input',JSON.stringify({key:k,value:v}))}
 function release(id){
@@ -74,7 +55,7 @@ function edit(k){
 }
 for(const k of Object.keys(defaults)){
  const b=pads[k]=document.createElement('button');b.id=k;b.className='pad';b.setAttribute('aria-label',k==='eye'?'Mostrar ou ocultar HUD. Segure para editar':k);overlay.append(b);
- b.innerHTML=k==='stick'?'<i></i>':k==='fps'?'<span>— FPS</span><canvas width="140" height="42"></canvas><small style="font:inherit">— ms</small>':'<svg viewBox="0 0 24 24"><path d="'+icons[k]+'"/>'+(k==='eye'?'<path class="slash" d="M3 3L21 21"/>':'')+'</svg>';
+ b.innerHTML=k==='stick'?'<i></i>':k==='fps'?'<span>— FPS</span><canvas width="280" height="64"></canvas><small>— ms</small>':'<img draggable="false" alt="" src="v3/'+k+'.png">';
  b.onpointerdown=e=>{
  e.preventDefault();b.setPointerCapture(e.pointerId);
  const r=b.getBoundingClientRect(),game=!editing&&k!=='eye'&&k!=='fps';
@@ -82,7 +63,7 @@ for(const k of Object.keys(defaults)){
  if(editing){edit(k);return}
  if(k==='eye'){timer=setTimeout(()=>edit('fire'),550);return}
  if(!game)return;
- b.classList.add('pressed');if(k==='stick')move(e);else emit(k,true)
+ b.classList.add('pressed');if(k==='stick')move(e);else {if(/^w[1-4]$/.test(k))equipped(+k[1]);emit(k,true)}
  };
  b.onpointermove=move;b.onpointerup=e=>{
  const tap=touches.has(e.pointerId)&&!editing&&k==='eye';release(e.pointerId);if(tap)toggle()};
@@ -94,12 +75,22 @@ function stats(fps,ms,temp){
  samples.push(ms);if(samples.length>60)samples.shift();
  $('#fps span').textContent=Math.round(fps)+' FPS';
  $('#fps small').textContent=ms.toFixed(1)+' ms'+(Number.isFinite(temp)?' '+temp.toFixed(1)+'°':'');
- const c=$('canvas').getContext('2d');c.clearRect(0,0,140,42);
- samples.forEach((v,i)=>{c.fillStyle=v>1250/cfg.target?'#f04844':'#efdbb8';c.fillRect(i*2.3,42,2,-Math.min(42,v*cfg.target*.022))})
+ const c=$('#fps canvas').getContext('2d');c.clearRect(0,0,280,64);
+ c.lineWidth=3;c.lineCap='round';
+ const y=v=>Math.max(4,Math.min(60,44-(v*cfg.target/1000-1)*55));
+ for(let i=1;i<samples.length;i++){
+ const x=278-(samples.length-1-i)*4.65;
+ c.strokeStyle=Math.max(samples[i-1],samples[i])>1250/cfg.target?'#ff473a':'#efdbb8';
+ c.beginPath();c.moveTo(x-4.65,y(samples[i-1]));c.lineTo(x,y(samples[i]));c.stroke()
+ }
+}
+function equipped(slot){
+ for(let i=1;i<=4;i++)pads['w'+i].classList.toggle('equipped',i===slot)
 }
 function showHud(){main.hidden=true;overlay.hidden=false;document.body.className=native?'':'demo';arrange()}
 function back(){if(editing){layout=snapshot;editing=false;bar.hidden=true;arrange();return}
  releaseAll();if(native)send('back');else{overlay.hidden=true;main.hidden=false;render(0)}}
+window.equipped=equipped;
 window.onblur=releaseAll;window.onresize=arrange;window.oncontextmenu=()=>false;
 window.onkeydown=e=>{if(e.key==='Escape')back()};
 overlay.hidden=true;if(location.hash==='#hud')showHud();

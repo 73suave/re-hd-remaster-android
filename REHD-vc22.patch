@@ -1,0 +1,43 @@
+--- a/tools/patch_rexglue.py
++++ b/tools/patch_rexglue.py
+@@ -17879,6 +17879,40 @@
+ 
+ }  // namespace nacho_spk
+ '''
++    # VC22: apply to the embedded template and already populated SDK trees.
++    # Preserve unrelated local changes, including REHD-specific seed filters.
++    def vc22_fix(text):
++        if '// REHD_VC22_LZX' in text:
++            return text
++        old = '        stream.insert(stream.end(), raw + pos, raw + comp_size);'
++        if text.count(old) != 1:
++            raise SystemExit('vc22: unexpected final LZX chunk in nacho_spk_seed.h')
++        new = r'''        // REHD_VC22_LZX: FF | decoded BE16 | compressed BE16 | payload.
++        // The optional zero terminator and frame header are outside the bitstream.
++        const size_t left = comp_size - pos;
++        const size_t expected = dec_size - j * 32768;
++        if (left >= 5 && raw[pos] == 0xFF &&
++            ReadBE16(raw + pos + 1) == expected) {
++          const size_t packed = ReadBE16(raw + pos + 3);
++          if (!packed || packed > left - 5) {
++            bad = true;
++            break;
++          }
++          const auto* payload = raw + pos + 5;
++          stream.insert(stream.end(), payload, payload + packed);
++        } else {
++          // Preserve the original raw-tail form.
++          stream.insert(stream.end(), raw + pos, raw + comp_size);
++        }'''
++        return text.replace(old, new).replace('(final partial chunk unprefixed)',
++                '(final partial chunk extended or raw)')
++    hdr_text = vc22_fix(hdr_text)
++    if hdr.is_file():
++        original = hdr.read_text()
++        fixed = vc22_fix(original)
++        if fixed != original:
++            hdr.write_text(fixed)
++    print('vc22: SPK LZX extended tail enabled')
+     if not hdr.is_file():
+         hdr.write_text(hdr_text)
+         print(f"patched: {hdr}")
