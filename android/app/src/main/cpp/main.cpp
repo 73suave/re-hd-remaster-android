@@ -1905,6 +1905,9 @@ int RunAndroidApp(int argc, char** argv) {
   if (!game_data.empty()) {
     namespace fs = std::filesystem;
     std::error_code ec;
+    const std::string trace_path = game_data + "/rehd-vc11.txt";
+    const int trace_rc = ::setenv("REHD_VC11_TRACE", trace_path.c_str(), 1);
+    std::fprintf(stderr, "vc11: trace_env_rc=%d period=300 last=5400\n", trace_rc);
     const fs::path log_file = fs::path(game_data) / "rehd-log.txt";
     const fs::path prev_file = fs::path(game_data) / "rehd-log-prev.txt";
     fs::remove(prev_file, ec);
@@ -2071,7 +2074,9 @@ int RunAndroidApp(int argc, char** argv) {
   rex::cvar::SetFlagByName("nacho_beta1_skip_mirror_general", "true");  // vc9 vc7
   rex::cvar::SetFlagByName("nacho_beta1_skip_noflush", "true");  // vc9 vc7
   rex::cvar::SetFlagByName("nacho_alfa9_direct_tex_resolve", "true");  // vc9 vc7
-  std::fprintf(stderr, "vc10: skips vc7 on texture_quality=0 vrs=0 sys_norm16_keep=0 norm16_float_linear=1\n");
+  std::fprintf(stderr, "vc11: requested keep_norm=%d vrs=%d texture_quality=%d skip_dump=%d skip_mirror_notex=%d clear_page_state=%d\n",
+               options.sys_norm16_keep, options.vrs, options.texture_quality,
+               options.skip_dump, options.skip_mirror_notex, options.clear_page_state);
   // beta0.15.4: downscale interno 3/4, init-only, default off.
   rex::cvar::SetFlagByName("nacho_downscale_3_4",
                            options.downscale_3_4 ? "true" : "false");

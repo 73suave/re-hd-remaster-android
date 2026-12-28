@@ -6,7 +6,7 @@ BT=$SDK/build-tools/35.0.0
 JDK=~/workspace/toolchains/jdk
 NDK=$SDK/ndk/27.3.13750724
 export JAVA_HOME=$JDK; export PATH=$JDK/bin:$PATH
-OUT=final/re-hd-remaster-alfa0_10.apk
+OUT=final/re-hd-remaster-alfa0_11.apk
 rm -rf build-apk && mkdir -p build-apk/res build-apk/gen build-apk/classes build-apk/dex final
 sed 's|<manifest |<manifest package="com.netherfiles.rehd" |' android/app/src/main/AndroidManifest.xml > build-apk/AndroidManifest.xml
 $BT/aapt2 compile --dir android/app/src/main/res -o build-apk/res.zip
@@ -14,7 +14,7 @@ $BT/aapt2 link -o build-apk/base.apk -I $SDK/platforms/android-35/android.jar \
   --manifest build-apk/AndroidManifest.xml \
   -A android/app/src/main/assets --java build-apk/gen \
   --min-sdk-version 29 --target-sdk-version 35 \
-  --version-code 10 --version-name 0.10-alfa \
+  --version-code 11 --version-name 0.11-alfa \
   build-apk/res.zip
 find android/app/src/main/java rexglue-sdk/thirdparty/sdl3/android-project/app/src/main/java build-apk/gen -name '*.java' > build-apk/sources.txt
 $JDK/bin/javac -encoding UTF-8 -source 17 -target 17 -cp $SDK/platforms/android-35/android.jar -d build-apk/classes @build-apk/sources.txt

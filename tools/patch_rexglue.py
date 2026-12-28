@@ -18936,6 +18936,160 @@ def patch_cache71(sdk: pathlib.Path) -> None:
         ('  NachoSaveAndDestroyPipelineCaches();  // NACHO_VK_PIPELINE_CACHE\n  shader_storage_cache_root_.clear();', '  NachoSaveAndDestroyPipelineCaches();  // NACHO_VK_PIPELINE_CACHE\n  if (!shader_storage_cache_root_.empty())  // NACHO_CACHE71\n    NachoCache71Sync(shader_storage_cache_root_, false);\n  shader_storage_cache_root_.clear();'),
     ], 'patch_cache71_pipeline_cache.cpp')
 
+def patch_rehd_vc11(sdk: pathlib.Path) -> None:
+    """Sample command recording, never change guest state or enqueue GPU work."""
+    vk = sdk / "src/graphics/vulkan"
+    cp = vk / "command_processor.cpp"
+    tc = vk / "texture_cache.cpp"
+
+    def before(path, anchor, block):
+        data = path.read_text()
+        if data.count(anchor) != 1:
+            raise SystemExit(f"vc11: anchor missing or ambiguous: {anchor}")
+        if block + anchor not in data:
+            path.write_text(data.replace(anchor, block + anchor, 1))
+
+    before(tc, '    // Log which formats are not supported or supported via fallbacks.', r'''    // REHD_VC11_FORMAT after capability checks, before reporting fallbacks.
+    if ((i >= 24 && i <= 26) || i == 49 || i == 59) {
+      REXGPU_INFO("vc11: fmt={} vkU={} vkS={} linearCapU={} linearCapS={} loadU={} loadS={}",
+                  uint32_t(i), uint32_t(host_format.format_unsigned.format),
+                  uint32_t(host_format.format_signed.format),
+                  bool(host_format.format_unsigned.linear_filterable),
+                  bool(host_format.format_signed.linear_filterable),
+                  uint32_t(host_format.format_unsigned.load_shader),
+                  uint32_t(host_format.format_signed.load_shader));
+    }
+''')
+    before(cp, '#include <algorithm>', r'''#include <cstdio>
+#include <cstdlib>
+#include <string>
+namespace {
+struct RehdVc11 {
+  std::string data;
+  unsigned draws = 0, copies = 0, hit = 0, dropped = 0;
+  unsigned skipped = 0, w = 0, h = 0;
+  int x = 0, y = 0;
+  bool started = false;
+  template<class... A> void add(const char* fmt, A... args) {
+    if (data.size() >= 384 * 1024) { ++dropped; return; }
+    char buf[256];
+    int n = std::snprintf(buf, sizeof(buf), fmt, args...);
+    if (n > 0 && size_t(n) < sizeof(buf)) data.append(buf, size_t(n));
+    else ++dropped;
+  }
+};
+static thread_local RehdVc11 rehd_vc11;
+static inline bool RehdSample(unsigned long long f) {
+  return f && f <= 5400 && f % 300 == 0;
+}
+}  // namespace
+''')
+    before(cp, '  // Pixel shader analysis.', r'''  auto vc11_skip = [&](const char* reason) {
+    if (!RehdSample(frame_current_)) return;
+    auto& q = rehd_vc11;
+    ++q.skipped;
+    q.add("E %u %016llx %u %s %08x %08x\n", q.draws,
+          static_cast<unsigned long long>(vertex_shader->ucode_data_hash()),
+          unsigned(index_count), reason, unsigned(regs.Get<reg::RB_DEPTHCONTROL>().value),
+          unsigned(regs.Get<reg::PA_SU_SC_MODE_CNTL>().value));
+  };
+''')
+    before(cp, '    // Unlikely that zero would even really be legal though.', '    vc11_skip("pitch");\n')
+    before(cp, '      // This draw has no effect.', '      vc11_skip("no_raster");\n')
+    before(cp, '      // Nothing to draw.', '      vc11_skip("empty");\n')
+    before(cp, '    frame_used_async_placeholder_pipeline_ = true;', '    vc11_skip("placeholder");\n')
+    before(cp, '  SetScissor(scissor_rect);', r'''  if (RehdSample(frame_current_)) {
+    auto& q = rehd_vc11;
+    q.x = scissor_rect.offset.x;
+    q.y = scissor_rect.offset.y;
+    q.w = scissor_rect.extent.width;
+    q.h = scissor_rect.extent.height;
+  }
+''')
+    before(cp, '    // Special copy handling.', r'''    if (RehdSample(frame_current_)) {
+      auto& q = rehd_vc11;
+      unsigned src = regs.Get<reg::RB_COPY_CONTROL>().copy_src_select;
+      q.add("C %u %u %08x %08x %08x\n", q.draws, src,
+            src < 4 ? unsigned(regs[reg::RB_COLOR_INFO::rt_register_indices[src]]) : 0u,
+            unsigned(regs[XE_GPU_REG_RB_COPY_DEST_BASE]) & 0x1fffffffu,
+            unsigned(regs[XE_GPU_REG_RB_COPY_DEST_INFO]));
+      ++q.copies;
+    }
+''')
+    before(cp, '  if (nacho_desc_hit) {', r'''  if (RehdSample(frame_current_))
+    rehd_vc11.hit = nacho_desc_hit ? 2u : (nacho_desc_bits ? 1u : 0u);
+''')
+    before(cp, '  // Invalidate textures in memexported memory and watch for changes.', r'''  if (RehdSample(frame_current_)) {
+    auto& q = rehd_vc11;
+    const auto cc = regs.Get<reg::RB_COLORCONTROL>();
+    q.add("D %u %016llx %016llx %u %x %08x %08x %u %u %x\n",
+          ++q.draws, static_cast<unsigned long long>(vertex_shader->ucode_data_hash()),
+          pixel_shader ? static_cast<unsigned long long>(pixel_shader->ucode_data_hash()) : 0ull,
+          unsigned(index_count), unsigned(normalized_color_mask), unsigned(cc.value),
+          unsigned(regs[XE_GPU_REG_RB_ALPHA_REF]), q.hit,
+          unsigned(regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable), unsigned(used_texture_mask));
+    q.add("Z %08x %08x %08x %08x %08x %d %d %u %u %u\n",
+          unsigned(regs.Get<reg::RB_DEPTHCONTROL>().value), unsigned(normalized_depth_control.value),
+          unsigned(regs.Get<reg::PA_SU_SC_MODE_CNTL>().value),
+          unsigned(regs[XE_GPU_REG_RB_STENCILREFMASK]), unsigned(regs[XE_GPU_REG_RB_STENCILREFMASK_BF]),
+          q.x, q.y, q.w, q.h, unsigned(primitive_processing_result.host_draw_vertex_count));
+    for (unsigned t = 0; t < 4; ++t) {
+      if (!(normalized_color_mask & (15u << (4*t)))) continue;
+      q.add("R %u %08x %08x\n", t,
+            unsigned(regs[reg::RB_COLOR_INFO::rt_register_indices[t]]),
+            unsigned(regs[reg::RB_BLENDCONTROL::rt_register_indices[t]]));
+    }
+    for (unsigned t = 0; t < 32; ++t) {
+      if (!(used_texture_mask & (1u << t))) continue;
+      auto f = regs.GetTextureFetch(t);
+      q.add("T %u %u %08x %03x %d %08x %08x %08x %08x %08x %08x\n",
+            t, unsigned(f.format), unsigned(f.base_address) << 12, unsigned(f.swizzle),
+            int(f.exp_adjust), f.dword_0, f.dword_1, f.dword_2, f.dword_3, f.dword_4, f.dword_5);
+    }
+    unsigned signature = 2166136261u, count = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+      auto mask = current_float_constant_map_pixel_[i];
+      uint32_t b;
+      while (rex::bit_scan_forward(mask, &b)) {
+        mask &= ~(1ull << b);
+        ++count;
+        for (unsigned j = 0; j < 4; ++j) {
+          unsigned word = regs[XE_GPU_REG_SHADER_CONSTANT_256_X + i*256 + b*4 + j];
+          signature = (signature ^ word) * 16777619u;
+        }
+      }
+    }
+    q.add("P %u %08x\n", count, signature);
+    const auto& bitmap = vertex_shader->constant_register_map().vertex_fetch_bitmap;
+    for (unsigned t = 0; t < 96; ++t) {
+      if (!(bitmap[t >> 5] & (1u << (t & 31)))) continue;
+      auto v = regs.GetVertexFetch(t);
+      q.add("V %u %08x %u\n", t, unsigned(v.address) << 2, unsigned(v.size));
+    }
+  }
+''')
+    before(cp, '    closed_frame_submissions_[(frame_current_++) % kMaxFramesInFlight] = GetCurrentSubmission() - 1;', r'''    if (RehdSample(frame_current_)) {
+      auto& q = rehd_vc11;
+      const char* path = std::getenv("REHD_VC11_TRACE");
+      auto out = path ? std::fopen(path, q.started ? "ab" : "wb") : nullptr;
+      bool ok = false;
+      if (out) {
+        ok = std::fprintf(out, "F %llu %u %u %u\n",
+                          static_cast<unsigned long long>(frame_current_),
+                          q.draws, q.copies, q.dropped) > 0 &&
+             std::fwrite(q.data.data(), 1, q.data.size(), out) == q.data.size();
+        ok = std::fclose(out) == 0 && ok;
+        q.started = true;
+      }
+      REXGPU_INFO("vc11: frame={} draws={} copies={} dropped={} saved={} early={}",
+                  frame_current_, q.draws, q.copies, q.dropped, ok, q.skipped);
+      q.skipped = 0;
+      q.data.clear();
+      q.draws = q.copies = q.hit = q.dropped = 0;
+    }
+''')
+
+
 def main() -> int:
     args = [a for a in sys.argv[1:] if a != "--from-cmake"]
     from_cmake = "--from-cmake" in sys.argv[1:]
@@ -19020,6 +19174,7 @@ def main() -> int:
     patch_sysfmt69(sdk)
     patch_sysfmt70(sdk)
     patch_cache71(sdk)
+    patch_rehd_vc11(sdk)
     # Generated code lives in <repo>/generated/default. CMake runs this
     # script with the repo root as cwd; when run by hand from elsewhere,
     # fall back to the SDK's parent (rexglue-sdk/ sits in the repo root).

@@ -73,7 +73,7 @@ public final class MainActivity extends Activity {
     static final String DEFAULT_GAME_DIR = "/sdcard/REHDRemaster";
     static String GAME_DIR = DEFAULT_GAME_DIR;
     /** Carimbo visivel da build (launcher, overlay, LEIA-ME, log). */
-    static final String APP_VERSION = "0.10-alfa";
+    static final String APP_VERSION = "0.11-alfa";
     // beta0.15.6: idioma automatico pelo locale do telefone
     // (pt/en/es; outro idioma cai pra en), mesma fonte de sempre.
     // 1.0: seletor manual (aba Sistema) vence o automatico --
@@ -1255,7 +1255,7 @@ public final class MainActivity extends Activity {
             frame.addView(mansionLauncher, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
-            Diag.log("launcher mansion 0.10-alfa on");
+            Diag.log("launcher mansion 0.11-alfa on");
         } catch (Throwable e) {
             Diag.logThrowable("launcher mansion", e);
             frame.addView(root, new FrameLayout.LayoutParams(
