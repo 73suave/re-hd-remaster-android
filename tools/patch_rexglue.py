@@ -116,7 +116,17 @@ def ensure_pinned_sdk(sdk: pathlib.Path) -> None:
 
 def replace_once(path: pathlib.Path, old: str, new: str, marker: str) -> None:
     text = path.read_text()
-    if marker in text:
+    # Later passes insert code between these anchor lines. On a warm SDK
+    # recognize their final forms rather than adding a second close/reset.
+    successors = {
+        "NachoTightClose(deferred_command_buffer_);  // NACHO_BETA4\n  nacho_stat_render_passes":
+            "NachoTightClose(deferred_command_buffer_);  // NACHO_BETA4\n  if (nacho_pass_is_guest",
+        "NachoTightClose(deferred_command_buffer_);  // NACHO_BETA4\n    deferred_command_buffer_.Execute":
+            "NachoTightClose(deferred_command_buffer_);  // NACHO_BETA4\n    {  // NACHO_STALL deferred execute owner",
+        "nacho_pass_is_guest = false;  // NACHO_BETA6\n  nacho_pass_draws":
+            "nacho_pass_is_guest = false;  // NACHO_BETA6\n  nacho_b12_guest_pass = false;",
+    }
+    if marker in text or (marker in successors and successors[marker] in text):
         print(f"already patched: {path}")
         return
     if old not in text:
@@ -2325,7 +2335,7 @@ bool NachoTryCustomDriver(VulkanInstance::Functions& ifn) {
           gipa(probe_instance, "vkGetPhysicalDeviceProperties"))) {
     VkPhysicalDeviceProperties properties{};
     get_properties(probe_device, &properties);
-    REXLOG_INFO("NACHO_DRIVER: custom driver OK - device \'{}\' driverVersion={:#x} apiVersion={}.{}.{}",
+    REXLOG_INFO("NACHO_DRIVER: custom driver OK - device '{}' driverVersion={:#x} apiVersion={}.{}.{}",
                 properties.deviceName, properties.driverVersion,
                 VK_API_VERSION_MAJOR(properties.apiVersion),
                 VK_API_VERSION_MINOR(properties.apiVersion),
@@ -2782,7 +2792,7 @@ def patch_brutal5(sdk: pathlib.Path) -> None:
     replace_once(
         tq,
         "  dp::spin_wait_strategy wait_strategy_;\n",
-        "  dp::blocking_wait_strategy wait_strategy_;  // NACHO_BRUTAL5\n",
+        "  NachoBlockingWaitStrategy wait_strategy_;  // NACHO_BRUTAL5\n",
         "NachoBlockingWaitStrategy wait_strategy_",
     )
     replace_once(
@@ -9840,7 +9850,7 @@ def patch_beta1(sdk: pathlib.Path) -> None:
         "                             : nacho_stat_skip_mirror_general)\n"
         "                .fetch_add(1, std::memory_order_relaxed);\n"
         "          } else {\n",
-        "nacho_beta1_skip_mirror_general",
+        "REXCVAR_GET(nacho_beta1_skip_mirror_general)",
     )
     # P1: bind/push do espelho somem quando skip
     replace_once(
@@ -11233,16 +11243,6 @@ def patch_beta3(sdk: pathlib.Path) -> None:
     # file-scope counter externs (extern "C" vars cannot be
     # declared inside a function)
     replace_once(
-        tcache,
-        'REXCVAR_DEFINE_BOOL(nacho_beta3_texture_low, false, "GPU/Vulkan",  // NACHO_BETA3\n',
-        'extern "C" std::atomic<unsigned long long> nacho_stat_texlow_applied;  // NACHO_BETA3\n'
-        'extern "C" std::atomic<unsigned long long> nacho_stat_texlow_bytes_saved;  // NACHO_BETA3\n'
-        'extern "C" std::atomic<unsigned long long> nacho_stat_texlow_skip_format;  // NACHO_BETA3\n'
-        'extern "C" std::atomic<unsigned long long> nacho_stat_texlow_skip_other;  // NACHO_BETA3\n'
-        'REXCVAR_DEFINE_BOOL(nacho_beta3_texture_low, false, "GPU/Vulkan",  // NACHO_BETA3\n',
-        "nacho_stat_texlow_applied;  // NACHO_BETA3",
-    )
-    replace_once(
         rtc,
         'REXCVAR_DEFINE_BOOL(nacho_alfa9_direct_tex_resolve, true, "GPU/Vulkan",\n',
         'extern "C" std::atomic<unsigned long long> nacho_stat_resolve_kpx;  // NACHO_BETA3\n'
@@ -11272,6 +11272,16 @@ def patch_beta3(sdk: pathlib.Path) -> None:
         '    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);\n'
         'REXCVAR_DEFINE_BOOL(nacho_beta1_overlap_page_index, true, "GPU/Vulkan",\n',
         "nacho_beta3_texture_low, false",
+    )
+    replace_once(
+        tcache,
+        'REXCVAR_DEFINE_BOOL(nacho_beta3_texture_low, false, "GPU/Vulkan",  // NACHO_BETA3\n',
+        'extern "C" std::atomic<unsigned long long> nacho_stat_texlow_applied;  // NACHO_BETA3\n'
+        'extern "C" std::atomic<unsigned long long> nacho_stat_texlow_bytes_saved;  // NACHO_BETA3\n'
+        'extern "C" std::atomic<unsigned long long> nacho_stat_texlow_skip_format;  // NACHO_BETA3\n'
+        'extern "C" std::atomic<unsigned long long> nacho_stat_texlow_skip_other;  // NACHO_BETA3\n'
+        'REXCVAR_DEFINE_BOOL(nacho_beta3_texture_low, false, "GPU/Vulkan",  // NACHO_BETA3\n',
+        "nacho_stat_texlow_applied;  // NACHO_BETA3",
     )
     replace_once(
         tcache,
@@ -12380,7 +12390,6 @@ def patch_beta7(sdk: pathlib.Path) -> None:
     replace_once(
         cp,
         '  nacho_pass_is_guest = false;  // NACHO_BETA6\n'
-        '  NachoTightClose(deferred_command_buffer_);  // NACHO_BETA4\n'
         '  nacho_stat_render_passes.fetch_add(1, std::memory_order_relaxed);  // NACHO_ALFA5\n',
         '  nacho_pass_is_guest = false;  // NACHO_BETA6\n'
         '  if (nacho_fuse_l2_pending) {  // NACHO_BETA7\n'
@@ -12388,7 +12397,6 @@ def patch_beta7(sdk: pathlib.Path) -> None:
         '    nacho_stat_fuse_l2_closed_before_guest.fetch_add(\n'
         '        1, std::memory_order_relaxed);\n'
         '  }\n'
-        '  NachoTightClose(deferred_command_buffer_);  // NACHO_BETA4\n'
         '  nacho_stat_render_passes.fetch_add(1, std::memory_order_relaxed);  // NACHO_ALFA5\n',
         "nacho_stat_fuse_l2_closed_before_guest.fetch_add",
     )
@@ -17387,6 +17395,10 @@ def _apply_mirror_pairs(path: pathlib.Path, pairs, label: str) -> None:
     s = path.read_text()
     orig = s
     for old, new in pairs:
+        if "NACHO_SYSFMT69 discriminator:" in new and "NACHO_SYSFMT70: default-on drop" in s:
+            continue
+        if "NACHO_SYSFMT69 rt_feat" in new and "NACHO_SYSFMT69 rt_feat" in s:
+            continue
         if new in s:
             continue
         if old in s:
@@ -19087,6 +19099,11 @@ def patch_rehd_vc19(sdk: pathlib.Path) -> None:
     h = sdk / "include/rex/graphics/vulkan/pipeline_cache.h"
     files = {p: p.read_text() for p in (pc, h)}
 
+    # Accept a vc27-scoped journal on the next CMake configure.
+    if "const auto vc19_path = vc27_dir / fmt::format(" in files[pc]:
+        files[pc] = files[pc].replace("const auto vc19_path = vc27_dir / fmt::format(",
+                                      "const auto vc19_path = cache_root / fmt::format(", 1)
+
     def change(p, old, new):
         if files[p].count(new) == 1:
             return
@@ -20051,6 +20068,8 @@ def main() -> int:
     patch_rehd_vc20_shaders(sdk)
     patch_rehd_vc21(sdk)
     patch_rehd_vc25(sdk)
+    import runpy
+    runpy.run_path(str(pathlib.Path(__file__).with_name("rehd_vc27.py")))["apply"](sdk)
     # Generated code lives in <repo>/generated/default. CMake runs this
     # script with the repo root as cwd; when run by hand from elsewhere,
     # fall back to the SDK's parent (rexglue-sdk/ sits in the repo root).

@@ -1951,7 +1951,7 @@ int RunAndroidApp(int argc, char** argv) {
     // all append here; no prev/rotation files.
     const std::string log_path = log_file.string();
     if (FILE* probe = std::fopen(log_path.c_str(), "a")) {
-      std::fprintf(probe, "\n=== REHD session Beta 1.0 vc26 single-log ===\n");
+      std::fprintf(probe, "\n=== REHD session Beta 1.0 vc27 single-log ===\n");
       std::fclose(probe);
       rex::cvar::SetFlagByName("log_file", log_path);
     }
@@ -1995,6 +1995,14 @@ int RunAndroidApp(int argc, char** argv) {
   // SDK has no fractional/downscale option). Present mode: forbid
   // IMMEDIATE (tearing + spin), keep MAILBOX under the pacing cap.
   const Rev2Options options = ReadRev2Options(game_data);
+  std::error_code vc27_ec;
+  const bool vc27_off = !game_data.empty() && std::filesystem::is_regular_file(
+      std::filesystem::path(game_data) / "rehd-vc27-fallback.txt", vc27_ec);
+  const bool vc27 = options.mali_preset && !vc27_off &&
+      options.vulkan_driver != "radv" && options.vulkan_driver != "radv_new";
+  const int vc27_rc = ::setenv("REHD_VC27", vc27 ? "1" : "0", 1);
+  std::fprintf(stderr, "vc27: requested=%d rollback=%d env_rc=%d\n",
+               int(vc27), int(vc27_off), vc27_rc);
   ApplyPacingOptions(options);
   const std::string driver_status =
       PrepareVulkanDriver(game_data, options, lib_dir);
@@ -2069,14 +2077,16 @@ int RunAndroidApp(int argc, char** argv) {
   std::error_code vc19_ec;
   const bool vc19_sync = !game_data.empty() && std::filesystem::is_regular_file(
       std::filesystem::path(game_data) / "rehd-vc19-fallback.txt", vc19_ec);
-  const bool vc20s = game_data.empty() || !std::filesystem::is_regular_file(
+  const bool vc20s = vc27 || game_data.empty() || !std::filesystem::is_regular_file(
       std::filesystem::path(game_data) / "rehd-vc20-fallback.txt", vc19_ec);
   ::setenv("REHD_VC20_SHADERS", vc20s ? "1" : "0", 1);
+  // vc27: never let a legacy file silently disable the full warmup.
+  // Async placeholder hits in IssueDraw drop the draw. Require real PSOs.
   const bool vc19_async = !vc20s && options.async_shaders && !vc19_sync;
   std::fprintf(stderr, "vc20s: mode=%s\n", vc20s ? "all_known" : "vc19");
   std::fprintf(stderr, "vc26: mali_preset=%d mali_device=%d fps_cap=%d downscale_3_4=%d gamma_fast=%d texture_quality=%d fifo=%d\n", options.mali_preset, options.mali_device, options.fps_cap, options.downscale_3_4, options.gamma_fast, options.texture_quality, options.fifo_present);
   std::fprintf(stderr, "vc19: route=%s texture_soft_seconds=%d\n",
-               vc19_async ? "critical" : "sync", options.raid_light ? 120 : 180);
+               vc19_async ? "critical" : "sync", (options.raid_light || options.mali_preset) ? 120 : 180);
   rex::cvar::SetFlagByName("async_shader_compilation",
                            vc19_async ? "true" : "false");
   // Beta0.15.3: Raid leve baixa o teto do cache de textura

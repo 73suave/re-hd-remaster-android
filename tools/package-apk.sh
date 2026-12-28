@@ -14,7 +14,7 @@ $BT/aapt2 link -o build-apk/base.apk -I $SDK/platforms/android-35/android.jar \
   --manifest build-apk/AndroidManifest.xml \
   -A android/app/src/main/assets --java build-apk/gen \
   --min-sdk-version 29 --target-sdk-version 35 \
-  --version-code 26 --version-name "Beta 1.0" \
+  --version-code 27 --version-name "Beta 1.0" \
   build-apk/res.zip
 find android/app/src/main/java rexglue-sdk/thirdparty/sdl3/android-project/app/src/main/java build-apk/gen -name '*.java' > build-apk/sources.txt
 $JDK/bin/javac -encoding UTF-8 -source 17 -target 17 -cp $SDK/platforms/android-35/android.jar -d build-apk/classes @build-apk/sources.txt
