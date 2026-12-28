@@ -1,0 +1,17 @@
+*.xex
+*.exe
+*.apk
+*.aab
+*.keystore
+*.jks
+*.so
+*.webp
+*.png
+local.properties
+build/
+build-apk/
+build-native/
+generated/
+final/
+rexglue-sdk/
+*.log

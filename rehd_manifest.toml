@@ -1,0 +1,11 @@
+[project]
+name = "rehd"
+sdk_version = "0.10.0"
+game_root = "."
+
+[entrypoint]
+file_path = "Default.xex"
+out_directory_path = "generated/default"
+includes = [
+  "rehd_config.toml",
+]
