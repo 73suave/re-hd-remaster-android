@@ -362,6 +362,9 @@ public final class MainActivity extends Activity {
     static boolean isGameDir(File dir) {
         File xex = findXex(dir);
         if (xex == null) return false;
+        // vc38: qualquer default.xex grande vale (versoes/regioes
+        // mudam tamanho; amigo nao reconhecia e pedia pasta de novo)
+        if (xex.length() > 1024 * 1024) return true;
         if (xex.length() == EXPECTED_XEX_SIZE) return true;
         File[] files = dir.listFiles();
         if (files == null) return false;
@@ -442,11 +445,11 @@ public final class MainActivity extends Activity {
     // (driver do usuario) usam o mesmo loader+hook do RADV/MaliSX2;
     // o .so vem da pasta driver/ (zip AdrenoTools ou .so solto).
     private static final String[] DRIVER_VALUES = {"system", "radv", "mali",
-            "radv_new", "turnip", "powervr", "custom"};
+            "radv_new", "turnip", "powervr", "custom", "import", "panvk_frist", "panvk_faux"};
     private static final String[] DRIVER_LABELS =
             {"Sistema", "RADV Xclipse", "MaliSX2 (GPU Mali)",
              "RADV novo 1fb017b", "Turnip (Adreno)",
-             "PowerVR (IMG)", "Personalizado (seu driver)"};
+             "PowerVR (IMG)", "Personalizado (seu driver)", "Importar", "PanVK-Frist", "PanVK-Faux1"};
     static String DRIVER_DIR = GAME_DIR + "/driver";
     // Alfa4 VRS: fragment shading rate cut (480p-class shading cost).
     private static final int[] VRS_VALUES = {0, 1, 2, 3, 4};
@@ -1259,6 +1262,7 @@ public final class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
             Diag.log("launcher mansion 0.13-alfa on");
+            deepSearchGameAsync();
         } catch (Throwable e) {
             Diag.logThrowable("launcher mansion", e);
             frame.addView(root, new FrameLayout.LayoutParams(
@@ -1335,7 +1339,11 @@ public final class MainActivity extends Activity {
                     saveOptions();
                     refreshGauges();
                     if (spinner == driverSpinner) {
-                        refreshDriverStatus();
+                        if (idx == DRIVER_VALUES.length - 1) {
+                            pickDriverToImport();
+                        } else {
+                            refreshDriverStatus();
+                        }
                     }
                     if (spinner == langSpinner) {
                         applyLanguageSelection(idx);
@@ -1735,6 +1743,94 @@ public final class MainActivity extends Activity {
                 .show();
     }
 
+
+    /** vc31: opcao Importar no seletor de driver (botando pro lado).
+     *  Abre o seletor de arquivos; aceita .so ou .zip de qualquer
+     *  driver Vulkan arm64 (Turnip, Mali, RADV, PowerVR, generico),
+     *  copia pra driver/imported/, reconhece e seleciona Personalizado.
+     *  Launcher e fontes intactos: mesma pill, mesma fonte. */
+    private void pickDriverToImport() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, 43);
+        } catch (Exception e) {
+            Diag.logThrowable("pickDriverToImport", e);
+        }
+    }
+
+    private void importPickedDriver(Uri uri) {
+        new Thread(() -> {
+            String name = "driver-importado.so";
+            try (Cursor cursor = getContentResolver().query(uri,
+                    new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    String n = cursor.getString(0);
+                    if (n != null && !n.isEmpty()) name = new File(n).getName();
+                }
+            } catch (Exception e) { Diag.logThrowable("importDriverName", e); }
+            File dir = new File(DRIVER_DIR, "imported");
+            dir.mkdirs();
+            boolean ok = false; String kind = "custom"; String shown = name;
+            try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IOException("sem stream");
+                if (name.toLowerCase().endsWith(".zip")) {
+                    ZipInputStream zin = new ZipInputStream(in);
+                    ZipEntry e; byte[] buf = new byte[64 * 1024];
+                    while ((e = zin.getNextEntry()) != null) {
+                        String en = new File(e.getName()).getName();
+                        if (!en.endsWith(".so") && !en.equals("meta.json")) continue;
+                        try (FileOutputStream fos = new FileOutputStream(new File(dir, en))) {
+                            int r; while ((r = zin.read(buf)) > 0) fos.write(buf, 0, r);
+                        }
+                        if (en.endsWith(".so")) { ok = true; shown = en; kind = recognizeDriverName(en); }
+                    }
+                } else {
+                    File out = new File(dir, name.endsWith(".so") ? name : name + ".so");
+                    try (FileOutputStream fos = new FileOutputStream(out)) {
+                        byte[] buf = new byte[64 * 1024]; int r;
+                        while ((r = in.read(buf)) > 0) fos.write(buf, 0, r);
+                    }
+                    ok = out.length() > 0; shown = out.getName(); kind = recognizeDriverName(shown);
+                }
+            } catch (Exception e) { Diag.logThrowable("importPickedDriver", e); }
+            final boolean fok = ok; final String fkind = kind; final String fshown = shown;
+            Diag.log("vc31 driver import ok=" + fok + " kind=" + fkind + " file=" + fshown);
+            runOnUiThread(() -> {
+                if (fok) {
+                    driverSpinner.setSelection(driverIndex("custom"));
+                    String label = "Importado: " + ("turnip".equals(fkind) ? "Turnip"
+                            : "mali".equals(fkind) ? "Mali"
+                            : "radv".equals(fkind) ? "RADV"
+                            : "powervr".equals(fkind) ? "PowerVR" : fshown);
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .putString("vulkan_driver_v2", "custom")
+                            .putString("imported_driver_label", label).apply();
+                    saveOptions(); refreshPills(); refreshDriverStatus();
+                    syncMansionOptions(); pushMansionInfo();
+                    android.widget.Toast.makeText(this,
+                            "Driver importado: " + fshown + " (" + fkind + ")",
+                            android.widget.Toast.LENGTH_LONG).show();
+                } else {
+                    android.widget.Toast.makeText(this,
+                            "Não consegui importar esse driver",
+                            android.widget.Toast.LENGTH_LONG).show();
+                    refreshDriverStatus();
+                }
+            });
+        }).start();
+    }
+
+    private static String recognizeDriverName(String name) {
+        String n = name.toLowerCase(java.util.Locale.ROOT);
+        if (n.contains("freedreno") || n.contains("turnip") || n.contains("adreno")) return "turnip";
+        if (n.contains("malisx") || n.contains("mali")) return "mali";
+        if (n.contains("radeon") || n.contains("radv") || n.contains("xclipse")) return "radv";
+        if (n.contains("powervr")) return "powervr";
+        return "custom";
+    }
+
     /** beta0.15.2: seletor de save pra importar (arquivo do 360,
      *  savedata.dat solto ou zip do export). Backup datado antes. */
     private void pickSaveToImport() {
@@ -2003,7 +2099,7 @@ public final class MainActivity extends Activity {
                 new String[]{"Sistema", "RADV Xclipse",
                         "MaliSX2 (GPU Mali)", "RADV novo",
                         "Turnip (Adreno)", "PowerVR (IMG)",
-                        "Personalizado"}), lp);
+                        "Personalizado", "Importar"}), lp);
         // beta9 (C): chip de estado acima do paragrafo detalhado.
         driverChip = PremiumWidgets.statusChip(this, "Driver",
                 PremiumWidgets.ChipState.NEUTRAL);
@@ -2868,8 +2964,7 @@ public final class MainActivity extends Activity {
                 : t("fraco", "weak", "débil");
         String driver = detectedDriver();
         String driverNome = "radv".equals(driver) ? "RADV Xclipse"
-                : "mali".equals(driver) ? "MaliSX2"
-                : "turnip".equals(driver) ? "Turnip (Adreno)"
+                                : "turnip".equals(driver) ? "Turnip (Adreno)"
                 : "powervr".equals(driver) ? "PowerVR (IMG)"
                 : t("Sistema", "System", "Sistema");
         String config = tier == 2
@@ -2948,8 +3043,9 @@ public final class MainActivity extends Activity {
             return "radv";
         }
         int idx = driverSpinner.getSelectedItemPosition();
-        return idx >= 0 && idx < DRIVER_VALUES.length
+        String v = idx >= 0 && idx < DRIVER_VALUES.length
                 ? DRIVER_VALUES[idx] : "radv";
+        return "import".equals(v) ? "custom" : v;
     }
 
     /**
@@ -3899,6 +3995,46 @@ public final class MainActivity extends Activity {
     }
 
     /** Botao Procurar: forca a busca automatica agora. */
+    /** vc42: busca profunda do default.xex em todo o armazenamento. */
+    private File deepFindGame(File dir, int depth) {
+        if (dir == null || depth < 0) return null;
+        File xex = findXex(dir);
+        if (xex != null) return dir;
+        File[] files = dir.listFiles();
+        if (files == null) return null;
+        for (File f : files) {
+            if (!f.isDirectory()) continue;
+            String n = f.getName();
+            if (n.startsWith(".") || n.equals("Android")
+                    || n.equals("rehd-data") || n.equals("driver")) continue;
+            File found = deepFindGame(f, depth - 1);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private void deepSearchGameAsync() {
+        if (isGameDir(new File(GAME_DIR)) || !hasAllFiles()) return;
+        new Thread(() -> {
+            File root = Environment.getExternalStorageDirectory();
+            File found = deepFindGame(root, 8);
+            Diag.log("vc42 deep search found="
+                    + (found == null ? "none" : found.getAbsolutePath()));
+            if (found != null) {
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString("game_dir", found.getAbsolutePath())
+                        .putBoolean("first_run_done", true).apply();
+                runOnUiThread(() -> {
+                    setGameDir(found.getAbsolutePath());
+                    android.widget.Toast.makeText(this,
+                            "Jogo encontrado: " + found.getAbsolutePath(),
+                            android.widget.Toast.LENGTH_LONG).show();
+                    refresh();
+                });
+            }
+        }, "rehd-deep-search").start();
+    }
+
     private void searchGameNow() {
         if (!hasAllFiles()) {
             askAllFiles();
@@ -4890,6 +5026,24 @@ public final class MainActivity extends Activity {
 
     /** Primeiro uso: autorizacao -> seletor de pasta -> salva. */
     private void maybeFirstRunFlow() {
+        // vc43: permissao de arquivos pedida sempre na abertura
+        // (instalacao limpa nao pedia e a busca nao achava nada)
+        if (!hasAllFiles() && !firstRunPromptShown) {
+            firstRunPromptShown = true;
+            new AlertDialog.Builder(this)
+                    .setTitle(tr("Acesso aos arquivos"))
+                    .setMessage(tr("Pra achar o jogo onde ele estiver no celular, o app precisa de acesso a todos os arquivos. Toque em Permitir e ative a opcao na tela seguinte."))
+                    .setPositiveButton(tr("Permitir"), (d, w) -> {
+                        firstRunPromptShown = false;
+                        askAllFiles();
+                    })
+                    .setNegativeButton(tr("Agora nao"), (d, w) -> {
+                        firstRunPromptShown = false;
+                        if (firstRunPending()) finishFirstRun(DEFAULT_GAME_DIR);
+                    })
+                    .show();
+            return;
+        }
         if (!firstRunPending() || firstRunPromptShown) {
             return;
         }
@@ -4950,6 +5104,15 @@ public final class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode,
                                     Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == 43) {
+            Uri pickedUri = data != null ? data.getData() : null;
+            if (resultCode == RESULT_OK && pickedUri != null) {
+                importPickedDriver(pickedUri);
+            } else {
+                refreshDriverStatus();
+            }
+            return;
+        }
         if (requestCode == 42) {
             Uri pickedUri = data != null ? data.getData() : null;
             if (resultCode == RESULT_OK && pickedUri != null) {
@@ -4986,6 +5149,24 @@ public final class MainActivity extends Activity {
             finishFirstRun(DEFAULT_GAME_DIR);
             return;
         }
+        File picked = new File(path);
+        File resolved = resolveGameDir(picked, 6);
+        if (resolved != null) {
+            Diag.log("pickFolder resolved=" + resolved.getAbsolutePath());
+            finishFirstRun(resolved.getAbsolutePath());
+            return;
+        }
+        Diag.log("pickFolder no xex under " + path
+                + " readable=" + picked.canRead()
+                + " list=" + (picked.list() == null ? "null"
+                        : String.valueOf(picked.list().length)));
+        if (picked.list() == null && !hasAllFiles()) {
+            Diag.log("pickFolder unreadable, asking all-files");
+            askAllFiles();
+        }
+        android.widget.Toast.makeText(this,
+                "Pasta salva, mas não achei default.xex nela nem nas subpastas. Confira se o jogo está extraído (não zip/ISO/GOD).",
+                android.widget.Toast.LENGTH_LONG).show();
         finishFirstRun(path);
     }
 
@@ -4999,7 +5180,23 @@ public final class MainActivity extends Activity {
             }
             String volume = docId.substring(0, colon);
             String rel = docId.substring(colon + 1);
-            String base = "primary".equals(volume)
+            String base = null;
+            try {
+                android.os.storage.StorageManager sm =
+                        (android.os.storage.StorageManager)
+                                getSystemService(STORAGE_SERVICE);
+                for (android.os.storage.StorageVolume v
+                        : sm.getStorageVolumes()) {
+                    String uuid = v.getUuid();
+                    if (("primary".equals(volume) && v.isPrimary())
+                            || volume.equals(uuid)) {
+                        java.io.File d = v.getDirectory();
+                        if (d != null) base = d.getAbsolutePath();
+                        break;
+                    }
+                }
+            } catch (Exception ignored) {}
+            if (base == null) base = "primary".equals(volume)
                     ? Environment.getExternalStorageDirectory()
                             .getAbsolutePath()
                     : "/storage/" + volume;
@@ -5103,7 +5300,11 @@ public final class MainActivity extends Activity {
                     : resH >= 1440 ? "2560 × 1440" : "1280 × 720";
             String driver = prefs.getString("vulkan_driver_v2", detectedDriver());
             String driverLabel = "system".equals(driver) ? "Sistema"
-                    : "mali".equals(driver) ? "MaliSX2" : "RADV Xclipse";
+                                        : "turnip".equals(driver) ? "Turnip"
+                    : "powervr".equals(driver) ? "PowerVR"
+                    : "panvk_frist".equals(driver) ? "PanVK-Frist"
+                    : "panvk_faux".equals(driver) ? "PanVK-Faux1"
+                    : "custom".equals(driver) ? prefs.getString("imported_driver_label", "Importar") : "RADV Xclipse";
             int tex = prefs.getInt("texture_quality", 0);
             JSONObject cfg = new JSONObject();
             cfg.put("resolution", resolution);
@@ -5134,6 +5335,15 @@ public final class MainActivity extends Activity {
             info.put("device", Build.MANUFACTURER + " " + Build.MODEL
                     + " (" + deviceSoc() + ")");
             info.put("version", APP_VERSION);
+            String drv = getSharedPreferences(PREFS, MODE_PRIVATE)
+                    .getString("vulkan_driver_v2", detectedDriver());
+            info.put("driver", "system".equals(drv) ? "Sistema"
+                                        : "turnip".equals(drv) ? "Turnip"
+                    : "powervr".equals(drv) ? "PowerVR"
+                    : "panvk_frist".equals(drv) ? "PanVK-Frist"
+                    : "panvk_faux".equals(drv) ? "PanVK-Faux1"
+                    : "custom".equals(drv) ? getSharedPreferences(PREFS, MODE_PRIVATE).getString("imported_driver_label", "Importar") : "RADV Xclipse");
+            info.put("importedDriver", getSharedPreferences(PREFS, MODE_PRIVATE).getString("imported_driver_label", null));
             mansionLauncher.update(info);
         } catch (Throwable e) {
             Diag.logThrowable("pushMansionInfo", e);
@@ -5150,7 +5360,12 @@ public final class MainActivity extends Activity {
             String driver = cfg.optString("driver", "RADV Xclipse");
             driverSpinner.setSelection(driverIndex(
                     "Sistema".equals(driver) ? "system"
-                    : "MaliSX2".equals(driver) ? "mali" : "radv"));
+                                        : "Turnip".equals(driver) ? "turnip"
+                    : "PowerVR".equals(driver) ? "powervr"
+                    : "PanVK-Frist".equals(driver) ? "panvk_frist"
+                    : "PanVK-Faux1".equals(driver) ? "panvk_faux"
+                    : "Importar".equals(driver) || driver.startsWith("Importado")
+                    ? "custom" : "radv"));
             String tex = cfg.optString("texture", "Alta");
             textureSpinner.setSelection(indexOf(TEXTURE_VALUES,
                     "Baixa".equals(tex) ? 1 : "Mínima".equals(tex) ? 2 : 0));
@@ -5188,6 +5403,22 @@ public final class MainActivity extends Activity {
                     break;
                 case "folder":
                     pickGameFolder();
+                    break;
+                case "importDriver":
+                    pickDriverToImport();
+                    break;
+                case "open": {
+                    String url = data.optString("url", "");
+                    if (url.startsWith("https://youtube.com/")
+                            || url.startsWith("https://www.youtube.com/")
+                            || url.startsWith("https://github.com/")
+                            || url.startsWith("https://yagox-scripts.github.io/")) {
+                        openUrl(url);
+                    }
+                    break;
+                }
+                case "gate":
+                    Diag.log("hiago gate pending");
                     break;
                 case "verify":
                     refresh();

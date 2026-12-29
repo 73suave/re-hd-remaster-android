@@ -55,7 +55,7 @@ public final class Integrity {
             result = false;
         }
         cached = result;
-        Diag.log("integrity vc27 beta1.0 ok=" + result);
+        Diag.log("integrity vc44 beta1.0 ok=" + result);
         return result;
     }
 
