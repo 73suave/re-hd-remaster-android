@@ -28,6 +28,10 @@ public final class MansionView extends WebView {
         setFocusableInTouchMode(false);
         setOverScrollMode(OVER_SCROLL_NEVER);
         getSettings().setJavaScriptEnabled(true);
+        getSettings().setUseWideViewPort(false);
+        getSettings().setLoadWithOverviewMode(false);
+        getSettings().setTextZoom(100);
+        getSettings().setMediaPlaybackRequiresUserGesture(false);
         getSettings().setAllowContentAccess(false);
         getSettings().setAllowFileAccess(false);
         getSettings().setBlockNetworkLoads(true);
@@ -45,8 +49,12 @@ public final class MansionView extends WebView {
             if(key.matches("layout|hidden|options") && value.length()<16384)
                 prefs.edit().putString(key,value).apply();
         }
+        @JavascriptInterface public void copy(String text){
+            post(()->{try{android.content.ClipboardManager cm=(android.content.ClipboardManager)getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("rehd",text));}catch(Exception ignored){}});
+        }
         @JavascriptInterface public void event(String type,String json){
-            if(type.matches(hud?"input|back":"play|settings|folder|verify|clear|log|back"))
+            if(type.matches(hud?"input|back":"play|settings|folder|verify|clear|log|back|importDriver|open|gate"))
                 post(()->host.event(type,json));
         }
     }
