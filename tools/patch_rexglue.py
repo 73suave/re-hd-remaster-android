@@ -19987,6 +19987,9 @@ def main() -> int:
         print(f"not a ReXGlue SDK checkout: {sdk}", file=sys.stderr)
         return 2
     ensure_pinned_sdk(sdk)
+    import runpy
+    layer29 = runpy.run_path(str(pathlib.Path(__file__).with_name("rehd_vc29.py")))["transform"]
+    layer29(sdk, restore=True)
     patch_function_dispatcher(sdk)
     patch_mmio_handler(sdk)
     patch_xmemory(sdk)
@@ -20070,6 +20073,7 @@ def main() -> int:
     patch_rehd_vc25(sdk)
     import runpy
     runpy.run_path(str(pathlib.Path(__file__).with_name("rehd_vc27.py")))["apply"](sdk)
+    layer29(sdk)
     # Generated code lives in <repo>/generated/default. CMake runs this
     # script with the repo root as cwd; when run by hand from elsewhere,
     # fall back to the SDK's parent (rexglue-sdk/ sits in the repo root).

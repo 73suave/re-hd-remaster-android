@@ -225,6 +225,223 @@ def apply(sdk: Path):
     key = '  uint32_t limit_soft_lifetime = REXCVAR_GET(texture_cache_memory_limit_soft_lifetime) * 1000;'
     edit(src.parent/'pipeline/texture/cache.cpp', key, key+'''
   if (vc27_age_ && limit_soft_lifetime > 45000u) limit_soft_lifetime = 45000u;''')
+    # vc28. All edits validated in memory before writing the SDK.
+    before(ch, '  bool Vc27Mali() const {', '''  bool Vc28Mali() const { return vc28_mali_; }
+ private:
+  bool vc28_mali_ = false;
+ public:
+''')
+    before(cp, '  const char* vc27_requested =', '''  const char* request28 = std::getenv("REHD_VC28");
+''')
+    key = '  // fullDrawIndexUint32 is not supported.'
+    # Insert after vc27's full anchor, outside its idempotence check.
+    line = next(x for x in files[cp].splitlines() if x.startswith(key))
+    edit(cp, line+'\n', line+'''
+  vc28_mali_ = vc27_mali_ && request28 && request28[0] == '1';
+  REXGPU_INFO("vc28: arm_active={} fence_limit={} coalesce_reverted={}",
+              int(vc28_mali_), vc28_mali_ ? 3 : 0, int(vc28_mali_));
+''')
+    before(cp, '  if (nacho_coalesce_ms > 0) {', '''  if (vc28_mali_ && nacho_coalesce_ms == 16 &&
+      REXCVAR_GET(nacho_submit_coalesce_ms) == 8) nacho_coalesce_ms = 8;
+''')
+    before(cp, '  CheckSubmissionFenceAndDeviceLoss(await_submission);', '''  if (vc28_mali_) {
+    // Leave the storage ring intact. Only block on already submitted work.
+    if (is_opening_frame && frame_current_ > 2)
+      await_submission = std::max<uint64_t>(await_submission,
+          closed_frame_submissions_[(frame_current_ - 2) % kMaxFramesInFlight]);
+    if (!submission_open_ && submissions_in_flight_fences_.size() >= 3)
+      await_submission = std::max<uint64_t>(await_submission, GetCurrentSubmission() - 3);
+  }
+''')
+    stats = 'guest peak empty draw dump reuse direct mirror subset'.split()
+    before(cp, 'extern "C" std::atomic<unsigned long long> nacho_stat_draws;',
+           ''.join('extern "C" __attribute__((visibility("default"))) std::atomic<unsigned long long> vc28_'+n+'{0};\n' for n in stats))
+    before(rt,'extern "C" std::atomic<unsigned long long> nacho_stat_resolves;',
+           ''.join('extern "C" std::atomic<unsigned long long> vc28_'+n+';\n' for n in stats[4:]))
+    before(cp, '    fences_free_.pop_back();\n\n    submission_open_ = false;', '''    if (vc28_mali_) {
+      const auto n28 = submissions_in_flight_fences_.size();
+      auto old28 = vc28_peak.load(std::memory_order_relaxed);
+      while (old28 < n28 && !vc28_peak.compare_exchange_weak(
+             old28, n28, std::memory_order_relaxed)) {}
+    }
+''')
+    before(cp, '    closed_frame_submissions_[(frame_current_++)', '''    if (vc28_mali_) vc28_guest.fetch_add(1, std::memory_order_relaxed);
+''')
+    before(cp, '  // Two iterations because a submission (even the current one', '''  if (vc28_mali_ && is_rasterization_done && !memexport_writes_possible) {
+    draw_util::Scissor s28;
+    draw_util::GetScissor(regs, s28);
+    if (!s28.extent[0] || !s28.extent[1]) {
+      vc28_empty.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+  }
+''')
+    for cmd in ('CmdVkDraw(', 'CmdVkDrawIndexed('):
+        before(cp,'    deferred_command_buffer_.'+cmd+'primitive_processing_result.',
+               '    if (vc28_mali_) vc28_draw.fetch_add(1, std::memory_order_relaxed);\n')
+    # Never merge overlapping accesses or layout transitions. Explicit finite
+    # buffer ranges can be tested without overflowing offset + size.
+    edit(cp,'bool NachoBarrierRangesShareResource(\n','bool NachoBarrierRangesShareResource(bool ranges28,\n')
+    edit(cp,'if (NachoBarrierRangesShareResource(\n','if (NachoBarrierRangesShareResource(vc28_mali_,\n')
+    before(cp,'      if (buffer_barriers[i].buffer == buffer_barriers[j].buffer) {','''      if (ranges28 && buffer_barriers[i].buffer == buffer_barriers[j].buffer) {
+        const auto& a = buffer_barriers[i];
+        const auto& b = buffer_barriers[j];
+        if (a.srcQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED &&
+            a.dstQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED &&
+            b.srcQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED &&
+            b.dstQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED &&
+            a.size != VK_WHOLE_SIZE && b.size != VK_WHOLE_SIZE &&
+            (a.offset <= b.offset ? b.offset - a.offset >= a.size :
+                                    a.offset - b.offset >= b.size)) continue;
+      }
+''')
+    # FIFO remains on. Allow the SDK's synchronous guest-output path when
+    # there are no UI drawers. Keep the separate-present-device path intact.
+    vp = sdk/'src/ui/vulkan/vulkan_presenter.cpp'
+    anchor = '  is_vsync_implicit_out = paint_context_.swapchain_is_fifo;\n  return SurfacePaintConnectResult::kSuccess;'
+    edit(vp,anchor,'''  // vc28: this output is only a thread-selection hint to Presenter.
+  const char* req28 = std::getenv("REHD_VC28");
+  const char* req27 = std::getenv("REHD_VC27");
+  const bool immediate28 = vulkan_device_->properties().vendorID == 0x13B5u &&
+      req28 && *req28 == '1' && req27 && *req27 == '1';
+  vc28_guest_fifo.store(immediate28, std::memory_order_relaxed);
+  is_vsync_implicit_out = paint_context_.swapchain_is_fifo;
+  if (immediate28) REXLOG_INFO("vc28: guest_present_allowed=1 fifo={}",
+                               int(paint_context_.swapchain_is_fifo));
+  return SurfacePaintConnectResult::kSuccess;''')
+    before(vp, '#include <algorithm>',
+           '#include <cstdlib>  // vc28\n')
+    # Subsets of the last full, single-owner dump. No wrap or reinterpretation.
+    before(rt, '  VulkanRenderTarget* vc27_rt = nullptr;', '''  if (command_processor_.Vc28Mali() && dump_rectangles_.size() == 1 &&
+      dump_pitch && dump_pitch == vc27_pitch_ && vc27_width_ <= dump_pitch &&
+      dump_base >= vc27_base_ && dump_rows && dump_row_length_used &&
+      uint64_t(vc27_base_) + uint64_t(vc27_rows_) * dump_pitch <= xenos::kEdramTileCount) {
+    const auto& sub28 = dump_rectangles_.front();
+    auto* rt28 = static_cast<VulkanRenderTarget*>(sub28.render_target);
+    const auto delta28 = dump_base - vc27_base_;
+    if (sub28.row_first == 0 && sub28.rows == dump_rows && !sub28.row_first_start &&
+        sub28.row_last_end == dump_row_length_used &&
+        uint64_t(delta28 % dump_pitch) + dump_row_length_used <= vc27_width_ &&
+        uint64_t(delta28 / dump_pitch) + dump_rows <= vc27_rows_ &&
+        rt28->vc27_dump_ == vc27_epoch_ && vc27_epoch_ &&
+        edram_buffer_usage_ == EdramBufferUsage::kComputeRead &&
+        rt28->current_layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+      vc28_subset.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+  }
+''')
+    before(rt,'      command_buffer.CmdVkDispatch(\n          (draw_resolution_scale_x() *',
+           '      if (command_processor_.Vc28Mali()) vc28_dump.fetch_add(1, std::memory_order_relaxed);\n')
+    # One ticket per live image. A new ticket supersedes all prior copies,
+    # including partial writes. Never test by raw pointer or VkImage identity.
+    th, tc = inc/'texture_cache.h', src/'texture_cache.cpp'
+    before(inc.parent/'pipeline/texture/cache.h','    uint64_t nacho_direct_resolve_generation() const {',
+           '    uint64_t vc28_ticket = 0;\n')
+    before(th, '  uint64_t NachoBumpDirectResolveGeneration(void* texture);',
+           '''  uint64_t& Vc28Ticket(void* texture);
+''')
+    before(tc, 'uint64_t VulkanTextureCache::NachoBumpDirectResolveGeneration(void* texture) {',
+           '''uint64_t& VulkanTextureCache::Vc28Ticket(void* texture) {
+  return static_cast<Texture*>(texture)->vc28_ticket;
+}
+
+''')
+    before(tc,'  return static_cast<Texture*>(texture)->NachoBumpDirectResolveGeneration();',
+           '  if (command_processor_.Vc28Mali()) Vc28Ticket(texture) = 0;\n')
+    before(tc, '  nacho_stat_texture_loads.fetch_add(1, std::memory_order_relaxed);',
+           '  if (command_processor_.Vc28Mali()) texture.vc28_ticket = 0;\n')
+    before(rh,'    uint64_t vc27_dump_ = 0;', '''    uint64_t vc28_ticket = 0;
+    uint32_t vc28_flags = 0, vc28_x = 0, vc28_y = 0, vc28_w = 0, vc28_h = 0;
+''')
+    before(rh,'      if (vc27_dump_) vc27_dump_ = 0;', '      if (vc28_ticket) vc28_ticket = 0;\n')
+    edit(rt,'          if (nacho_dtex_ok && nacho_dtex_compute) {','''          auto* src28 = nacho_dtex_source_rt;
+          const bool eligible28 = command_processor_.Vc28Mali() && nacho_skip_mirror &&
+              nacho_dtex_ok && nacho_dtex_compute && src28 &&
+              nacho_dtex_candidate_count == 1 && !nacho_dtex_candidate.mip_max_level;
+          const bool same28 = eligible28 && !nacho_dtex_candidate.base_outdated &&
+              src28->vc28_ticket &&
+              src28->vc28_ticket == texture_cache.Vc28Ticket(nacho_dtex_candidate.texture) &&
+              src28->current_layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+              src28->vc28_flags == nacho_dtex_flags &&
+              src28->vc28_x == resolve_info.nacho_rect_x0 &&
+              src28->vc28_y == resolve_info.nacho_rect_y0 &&
+              src28->vc28_w == nacho_dtex_copy_width && src28->vc28_h == nacho_dtex_copy_height;
+          if (same28) {
+            // Preserve the logical write, watches, readback poison and guest clear.
+            const auto keep28 = src28->vc28_ticket;
+            nacho_dtex_generation = texture_cache.NachoBumpDirectResolveGeneration(
+                nacho_dtex_candidate.texture);
+            texture_cache.Vc28Ticket(nacho_dtex_candidate.texture) = keep28;
+            nacho_dtex_emitted = true;
+            vc28_reuse.fetch_add(1, std::memory_order_relaxed);
+          } else if (nacho_dtex_ok && nacho_dtex_compute) {''')
+    edit(rt,'              nacho_dtex_kind == 0) {\n            nacho_stat_downscale_direct_emit_fail',
+            '              nacho_dtex_kind == 0 && !same28) {\n            nacho_stat_downscale_direct_emit_fail')
+    before(rt,'          } else if (nacho_dtex_kind == 2) {','''            if (command_processor_.Vc28Mali()) vc28_direct.fetch_add(1, std::memory_order_relaxed);
+            if (eligible28) {
+              static std::atomic<uint64_t> serial28{0};
+              src28->vc28_ticket = serial28.fetch_add(1, std::memory_order_relaxed) + 1;
+              texture_cache.Vc28Ticket(nacho_dtex_candidate.texture) = src28->vc28_ticket;
+              src28->vc28_flags = nacho_dtex_flags;
+              src28->vc28_x = resolve_info.nacho_rect_x0;
+              src28->vc28_y = resolve_info.nacho_rect_y0;
+              src28->vc28_w = nacho_dtex_copy_width;
+              src28->vc28_h = nacho_dtex_copy_height;
+            }
+''')
+    before(rt, '          if (!nacho_skip_mirror) {  // NACHO_ALFA13\n            command_buffer.CmdVkDispatch(copy_group_count_x,',
+           '          if (!nacho_skip_mirror && command_processor_.Vc28Mali()) vc28_mirror.fetch_add(1, std::memory_order_relaxed);\n')
+    # Don't keep or merge byte-identical driver blobs. Prime the calling
+    # thread even when the journal is empty, before gameplay starts.
+    before(pipe, '                nacho_extra_bytes += nacho_blob.size();', '''                if (command_processor_.Vc28Mali() &&
+                    (nacho_blob == nacho_seed ||
+                     std::find(nacho_extra_seeds.begin(), nacho_extra_seeds.end(),
+                               nacho_blob) != nacho_extra_seeds.end())) {
+                  std::fclose(nacho_file);
+                  continue;
+                }
+''')
+    before(pipe,'  auto shader_storage_shareable_root = shader_storage_root / "shareable";',
+           '''  if (command_processor_.Vc28Mali()) {
+    const auto cache28 = NachoThreadPipelineCache(command_processor_.GetVulkanDevice());
+    REXGPU_INFO("vc28: driver_cache_ready={}", int(cache28 != VK_NULL_HANDLE));
+  }
+''')
+    # Existing LRU is submission-aware. Shorten cold retention only well above
+    # the soft budget. No reduction to the hard ceiling or hot working set.
+    before(inc.parent/'pipeline/texture/cache.h','  bool vc27_age_ = false;',
+           '  bool vc28_age_ = false;\n')
+    key = '  vc27_age_ = command_processor_.Vc27Mali();'
+    edit(tc,key,key+'\n  vc28_age_ = command_processor_.Vc28Mali();')
+    key = '    if (!limit_hard_exceeded && (texture->last_usage_time() + limit_soft_lifetime) > current_time) {'
+    edit(src.parent/'pipeline/texture/cache.cpp',key,'''    const uint32_t cold28 = vc28_age_ &&
+        total_host_memory_usage_mb > uint64_t(limit_soft_mb) + 128 &&
+        limit_soft_lifetime > 20000u ? 20000u : limit_soft_lifetime;
+    if (!limit_hard_exceeded && (texture->last_usage_time() + cold28) > current_time) {''')
+    ui = sdk/'src/ui/presenter.cpp'
+    before(vp, 'namespace rex {\nnamespace ui {\nnamespace vulkan {',
+           'extern "C" std::atomic<bool> vc28_guest_fifo;\n')
+    before(ui,'// NACHO_PACING: FPS cap + frame generation',
+           'extern "C" __attribute__((visibility("default"))) std::atomic<bool> vc28_guest_fifo{false};\n')
+    edit(ui,'  if (surface_paint_connection_has_implicit_vsync_) {',
+         '''  if (surface_paint_connection_has_implicit_vsync_ &&
+      !vc28_guest_fifo.load(std::memory_order_relaxed)) {''')
+    before(ui,'    if (spin_from > now) {','''    if (vc28_guest_fifo.load(std::memory_order_relaxed)) {
+      std::this_thread::sleep_until(nacho_next_deadline);
+    } else {
+''')
+    before(ui,'    nacho_stage_pace_ns.fetch_add(', '    }  // vc28 legacy yield loop\n')
+    before(ui,'          paint_result = PaintAndPresent(false);','''          if (vc28_guest_fifo.load(std::memory_order_relaxed)) {
+            static bool first28 = true;
+            if (first28) {
+              first28 = false;
+              REXLOG_INFO("vc28: guest_present_entered=1");
+            }
+          }
+''')
+    before(vp, '  // NACHO_FENCE67: decide present-device mode for this connection.',
+           '  vc28_guest_fifo.store(false, std::memory_order_relaxed);\n')
     for p, s in files.items():
         if s != p.read_text():
             p.write_text(s)

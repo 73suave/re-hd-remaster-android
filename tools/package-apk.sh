@@ -14,7 +14,7 @@ $BT/aapt2 link -o build-apk/base.apk -I $SDK/platforms/android-35/android.jar \
   --manifest build-apk/AndroidManifest.xml \
   -A android/app/src/main/assets --java build-apk/gen \
   --min-sdk-version 29 --target-sdk-version 35 \
-  --version-code 27 --version-name "Beta 1.0" \
+  --version-code 44 --version-name "Beta 1.0" \
   build-apk/res.zip
 find android/app/src/main/java rexglue-sdk/thirdparty/sdl3/android-project/app/src/main/java build-apk/gen -name '*.java' > build-apk/sources.txt
 $JDK/bin/javac -encoding UTF-8 -source 17 -target 17 -cp $SDK/platforms/android-35/android.jar -d build-apk/classes @build-apk/sources.txt
@@ -31,9 +31,10 @@ cp android/app/src/main/jniLibs/arm64-v8a/libvulkan_radeon.so build-apk/lib/arm6
 # aparelho Mali caia no driver do sistema). Deflated junto com
 # o RADV pra caber <100MB; extractNativeLibs=true extrai na
 # instalacao, arquivo identico, desempenho intocado.
-cp android/app/src/main/jniLibs/arm64-v8a/libvulkan_malisx2.so build-apk/lib/arm64-v8a/
+cp android/app/src/main/jniLibs/arm64-v8a/libvulkan_panvk_frist.so build-apk/lib/arm64-v8a/
+cp android/app/src/main/jniLibs/arm64-v8a/libvulkan_panvk_faux.so build-apk/lib/arm64-v8a/
 $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-unneeded build-apk/lib/arm64-v8a/*.so || true
-cd build-apk && zip -q -0 unsigned.apk lib/arm64-v8a/libmain.so lib/arm64-v8a/librexruntime.so lib/arm64-v8a/libhardware.so && zip -q -9 unsigned.apk lib/arm64-v8a/librexgpu-xenos.so lib/arm64-v8a/libc++_shared.so lib/arm64-v8a/libvulkan_hook.so lib/arm64-v8a/libvulkan_radeon.so lib/arm64-v8a/libvulkan_malisx2.so && cd ..
+cd build-apk && zip -q -9 unsigned.apk lib/arm64-v8a/libmain.so lib/arm64-v8a/librexruntime.so lib/arm64-v8a/libhardware.so lib/arm64-v8a/librexgpu-xenos.so lib/arm64-v8a/libc++_shared.so lib/arm64-v8a/libvulkan_hook.so lib/arm64-v8a/libvulkan_radeon.so lib/arm64-v8a/libvulkan_panvk_frist.so lib/arm64-v8a/libvulkan_panvk_faux.so && cd ..
 python3 tools/make-integrity.py build-apk/unsigned.apk android/debug.keystore
 $BT/zipalign -f -p 4 build-apk/unsigned.apk build-apk/aligned.apk
 $BT/apksigner sign --ks android/debug.keystore --ks-pass pass:android --key-pass pass:android --out $OUT build-apk/aligned.apk
