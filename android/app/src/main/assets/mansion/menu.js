@@ -18,7 +18,7 @@ function send(event,data={}){
  else if(event==='play')showHud();
  else if(event!=='settings')alert('Demonstração local. Esta ação depende do aplicativo Android.')
 }
-function updateInfo(data){Object.assign(info,data);render(tab)}
+function updateInfo(data){if(data.driver){cfg.driver=data.driver;save('options',cfg)}Object.assign(info,data);render(tab)}
 function render(i){
  tab=i;page.replaceChildren();main.className=i?'':'home';
  [...$('nav').children].forEach((n,j)=>n.classList.toggle('on',i===j));
@@ -30,14 +30,16 @@ function render(i){
  function set(k,v){cfg[k]=v;save('options',cfg);render(i);send('settings',cfg)}
  function choose(name,k,list){
  const r=row(name),move=d=>set(k,list[(list.indexOf(cfg[k])+d+list.length)%list.length]);
- button(r,'‹',()=>move(-1));add('strong',cfg[k],'',r);button(r,'›',()=>move(1))}
+ button(r,'‹',()=>move(-1));const v=add('strong',cfg[k],'',r);
+ if(k==='driver'&&cfg[k]==='Importar'){v.style.cursor='pointer';v.onclick=()=>send('importDriver')}
+ button(r,'›',()=>move(1))}
  if(i)add('h1',tabs[i]);
  if(i===0){
  const b=button(page,info.ready?'':'Selecionar pasta do jogo',()=>info.ready?send('play',cfg):send('folder'),info.ready?'':'missing');
  b.id='play';b.setAttribute('aria-label',info.ready?'Jogar':b.textContent);return}
  if(i===1){
  choose('Resolução interna','resolution',['854 × 480','960 × 540','1280 × 720','2560 × 1440']);
- choose('Driver gráfico','driver',['RADV Xclipse','Sistema','MaliSX2']);
+ choose('Driver gráfico','driver',['RADV Xclipse','Sistema','Turnip','PowerVR','PanVK-Frist','PanVK-Faux1',...(info.importedDriver?[info.importedDriver]:[]),'Importar']);
  choose('Textura','texture',['Alta','Baixa','Mínima']);
  choose('Anti-aliasing','aa',['Desligado','MSAA 2x']);
  add('p','Alterações aplicadas ao iniciar o jogo.')}
