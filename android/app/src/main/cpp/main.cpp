@@ -442,10 +442,11 @@ Rev2Options ReadRev2Options(const std::string& game_data) {
   }
   if (options.vulkan_driver != "radv" &&
       options.vulkan_driver != "radv_new" &&
-      options.vulkan_driver != "mali" &&
       options.vulkan_driver != "turnip" &&
       options.vulkan_driver != "powervr" &&
-      options.vulkan_driver != "custom") {
+      options.vulkan_driver != "custom" &&
+      options.vulkan_driver != "panvk_frist" &&
+      options.vulkan_driver != "panvk_faux") {
     options.vulkan_driver = "system";
   }
   return options;
@@ -586,6 +587,35 @@ bool NachoStagePrivateLoader(const std::filesystem::path& dest) {
   return write_ok;
 }
 
+
+// vc30: reconhecedor global de driver Vulkan (sem tocar launcher/fontes).
+// Qualquer .so arm64 em driver/ (recursivo) ou na raiz do jogo e
+// classificado pelo nome e pelas strings internas: Turnip/Freedreno,
+// Mali/MaliSX2, RADV/Radeon/Xclipse, PowerVR ou generico Vulkan.
+std::string NachoRecognizeDriver(const std::filesystem::path& path) {
+  std::string name = path.filename().string();
+  for (char& c : name) c = std::tolower((unsigned char)c);
+  auto has = [&](const char* k){ return name.find(k)!=std::string::npos; };
+  if (has("freedreno")||has("turnip")||has("adreno")) return "turnip";
+  if (has("malisx")||has("mali")) return "mali";
+  if (has("radeon")||has("radv")||has("xclipse")) return "radv";
+  if (has("powervr")||has("img")) return "powervr";
+  FILE* f=std::fopen(path.c_str(),"rb"); if(!f) return "";
+  std::string buf; buf.resize(4<<20);
+  size_t n=std::fread(buf.data(),1,buf.size(),f); std::fclose(f); buf.resize(n);
+  if (n<20 || std::memcmp(buf.data(),"\x7f""ELF",4)!=0 || buf[4]!=2) return "";
+  uint16_t machine=0; std::memcpy(&machine,buf.data()+18,2);
+  if (machine!=183) return "";  // EM_AARCH64
+  std::string low=buf; for(char& c:low)c=std::tolower((unsigned char)c);
+  auto s_has=[&](const char* k){return low.find(k)!=std::string::npos;};
+  if (s_has("freedreno")||s_has("turnip")) return "turnip";
+  if (s_has("malisx")||s_has("mali-g")||s_has("libvulkan_mali")) return "mali";
+  if (s_has("radv")||s_has("radeon")||s_has("xclipse")) return "radv";
+  if (s_has("powervr")) return "powervr";
+  if (s_has("vkgetinstanceprocaddr")||s_has("vulkan")) return "custom";
+  return "";
+}
+
 std::string PrepareVulkanDriver(const std::string& game_data,
                                 const Rev2Options& options,
                                 const std::string& lib_dir) {
@@ -629,10 +659,11 @@ std::string PrepareVulkanDriver(const std::string& game_data,
   }
   if (options.vulkan_driver != "radv" &&
       options.vulkan_driver != "radv_new" &&
-      options.vulkan_driver != "mali" &&
       options.vulkan_driver != "turnip" &&
       options.vulkan_driver != "powervr" &&
-      options.vulkan_driver != "custom") {
+      options.vulkan_driver != "custom" &&
+      options.vulkan_driver != "panvk_frist" &&
+      options.vulkan_driver != "panvk_faux") {
     return "system";
   }
   const bool mali = options.vulkan_driver == "mali";
@@ -641,9 +672,11 @@ std::string PrepareVulkanDriver(const std::string& game_data,
   // ou driver/ (zip AdrenoTools ja extraido pelo launcher). Mesmo
   // loader+hook; sem arquivo, fallback sistema. Sem stub libhardware
   // (Turnip/PowerVR resolvem gralloc pelo namespace, como MaliSX2).
+  const bool panvk = options.vulkan_driver == "panvk_frist" ||
+                     options.vulkan_driver == "panvk_faux";
   const bool user_driver = options.vulkan_driver == "turnip" ||
                            options.vulkan_driver == "powervr" ||
-                           options.vulkan_driver == "custom";
+                           options.vulkan_driver == "custom" || panvk;
   const char* tag = mali ? "mali" : (radv_new ? "radv_new"
                     : user_driver ? options.vulkan_driver.c_str()
                                   : "radv");
@@ -651,12 +684,22 @@ std::string PrepareVulkanDriver(const std::string& game_data,
   const fs::path driver_dir = fs::path(game_data) / "driver";
   std::error_code ec;
   fs::path source;
-  if (user_driver) {
+  if (panvk && !lib_dir.empty()) {
+    const fs::path embedded = fs::path(lib_dir) /
+        (options.vulkan_driver == "panvk_frist"
+             ? "libvulkan_panvk_frist.so" : "libvulkan_panvk_faux.so");
+    ec.clear();
+    if (fs::is_regular_file(embedded, ec)) source = embedded;
+    std::fprintf(stderr, "vc34: panvk embedded=%s found=%d\n",
+                 embedded.string().c_str(), int(!source.empty()));
+  }
+  if (user_driver && source.empty()) {
     const char* preferred[] = {"libvulkan_freedreno.so",
         "vulkan.freedreno.so", "vulkan.adreno.so",
         "vulkan.powervr.so", "libvulkan_powervr.so"};
     const fs::path dirs[] = {driver_dir / options.vulkan_driver,
-                             driver_dir};
+                             driver_dir / "imported", driver_dir,
+                             fs::path(game_data)};
     for (const fs::path& dir : dirs) {
       for (const char* name : preferred) {
         ec.clear();
@@ -671,14 +714,29 @@ std::string PrepareVulkanDriver(const std::string& game_data,
         const std::string name = entry.path().filename().string();
         if (entry.is_regular_file(ec) &&
             entry.path().extension() == ".so" &&
-            name != "vulkan.radeon.so" &&
-            name != "libvulkan_malisx2.so" &&
             name != "libhardware.so") {
+          const std::string kind = NachoRecognizeDriver(entry.path());
+          if (kind.empty()) continue;
+          if (options.vulkan_driver != "custom" &&
+              kind != options.vulkan_driver && kind != "custom") continue;
+          std::fprintf(stderr, "vc30: driver_recognized=%s file=%s\n",
+                       kind.c_str(), entry.path().string().c_str());
           source = entry.path();
           break;
         }
       }
       if (!source.empty()) break;
+    }
+    if (source.empty()) {
+      ec.clear();
+      for (const auto& entry : fs::recursive_directory_iterator(driver_dir, ec)) {
+        if (!entry.is_regular_file(ec) || entry.path().extension() != ".so") continue;
+        const std::string kind = NachoRecognizeDriver(entry.path());
+        if (kind.empty()) continue;
+        if (options.vulkan_driver != "custom" && kind != options.vulkan_driver && kind != "custom") continue;
+        std::fprintf(stderr, "vc30: driver_recognized=%s file=%s\n", kind.c_str(), entry.path().string().c_str());
+        source = entry.path(); break;
+      }
     }
     if (source.empty()) {
       return options.vulkan_driver +
@@ -795,7 +853,7 @@ std::string PrepareVulkanDriver(const std::string& game_data,
   std::fprintf(stderr, "REHD_DRIVER: %s %s\n", tag, stub_status.c_str());
   const fs::path dest_dir = fs::path(internal) / "driver";
   fs::create_directories(dest_dir, ec);
-  const fs::path dest = dest_dir / source.filename();
+  const fs::path dest = dest_dir / (panvk ? fs::path("libvulkan_panfrost.so") : source.filename());
   const auto source_size = fs::file_size(source, ec);
   ec.clear();
   const auto dest_size = fs::file_size(dest, ec);
@@ -1115,6 +1173,17 @@ void InstallLateDiagnostics() {
     unsigned long long last_generated =
         NachoCounterSum("nacho_generated_count");
     unsigned long long last_stat[220] = {};  // NACHO_FRENTE_C
+    const char* const names29[] = {"vc29_copies","vc29_blocks","vc29_texels",
+                                 "vc29_replace","vc29_handoff_ns","vc29_tiles","vc29_full"};
+    unsigned long long prev29[7]{};
+    const char* mode29 = std::getenv("REHD_VC29");
+    const bool monitor29 = mode29 && *mode29 != '0';
+    const bool half29 = monitor29 && *mode29 == '1';
+    const char* const names28[] = {"vc28_guest", "vc28_empty", "vc28_draw",
+        "vc28_dump", "vc28_reuse", "vc28_direct", "vc28_mirror", "vc28_subset"};
+    unsigned long long prev28[8]{};
+    const char* req28 = std::getenv("REHD_VC28");
+    const bool monitor28 = req28 && req28[0] == '1';
     const char* stat_names[220] = {  // NACHO_FRENTE_C
         "nacho_stat_draws",      "nacho_stat_reg_writes",
         "nacho_stat_const_written", "nacho_stat_const_skipped",
@@ -1630,6 +1699,61 @@ void InstallLateDiagnostics() {
                 0, std::memory_order_relaxed);
         if (v > cache_dump_ms_max) cache_dump_ms_max = v;
       }
+      if (monitor28) {
+        double n28[8]{};
+        for (int k = 0; k != 8; ++k) {
+          const auto value = NachoCounterSum(names28[k]);
+          n28[k] = value >= prev28[k] ? double(value - prev28[k]) : -1.0;
+          prev28[k] = value;
+        }
+        unsigned long long peak28 = 0;
+        for (void* ptr : NachoResolveAll("vc28_peak")) {
+          const auto v = static_cast<std::atomic<unsigned long long>*>(ptr)
+                             ->exchange(0, std::memory_order_relaxed);
+          if (v > peak28) peak28 = v;
+        }
+        if (n28[0] > 0) {
+          const auto per28 = [&](int k, double count) {
+            return count > 0 && stat_rate[k] >= 0 ? stat_rate[k] * 10.0 / count : -1.0;
+          };
+          const double shown28 = fps * 10.0;
+          const double g28 = n28[0];
+          if (monitor29) {
+            double z29[7]{};
+            for (int k = 0; k < 7; ++k) {
+              const auto value = NachoCounterSum(names29[k]);
+              z29[k] = !NachoCounterExists(names29[k]) || value < prev29[k] ?
+                  -1.0 : double(value-prev29[k]);
+              prev29[k] = value;
+            }
+            const auto by29 = [](double n, double d) {
+              return d > 0 && n >= 0 ? n/d : -1.0;
+            };
+            REXLOG_INFO("vc29: t={}s guest={:.0f} presented={:.0f} ratio={:.3f} "
+                "exec/g={:.2f} exec/frame={:.2f} barriers/g={:.2f} draws_vk/g={:.2f} "
+                "submits/g={:.2f} inflight_max={} gpu_ms_guest={:.2f} gpu_ms_frame={:.2f} "
+                "reuse_saved={:.0f} reuse_pixels={:.0f} empty_saved={:.0f} dump_hits={:.0f} "
+                "half_blocks4x4={:.0f} half_fetch_delta={:.0f} replaced={:.0f} handoff_ms_window={:.2f} "
+                "tiles_saved={:.0f} full_saved={:.0f} upload_kb/g={:.2f} texloads/g={:.2f}",
+                i*10, g28, shown28, shown28/g28, by29(z29[0],g28), by29(z29[0],shown28),
+                per28(11,g28), n28[2]/g28, per28(9,g28), peak28,
+                stat_rate[107]>0 && stat_rate[106]>=0 ? per28(106,g28)/1e6 : -1.0,
+                gpu_ms_frame, n28[4], z29[2], n28[1], n28[7], z29[1],
+                half29 && z29[1]>=0 ? z29[1]*5 : 0.0, z29[3], by29(z29[4],1e6),
+                z29[5], z29[6], per28(12,g28)/1024.0, per28(22,g28));
+          }
+          REXLOG_INFO("vc28: t={}s guest={:.0f} presented={:.0f} inflight_max={} "
+              "resolves/frame={:.2f} barriers/frame={:.2f} draws/frame={:.2f} submits/frame={:.2f} "
+              "gpu_ms_frame={:.2f} res/g={:.2f} barriers/g={:.2f} issued/g={:.2f} submits/g={:.2f} "
+              "gpu_ms_guest={:.2f} draws_vk/g={:.2f} dump/g={:.2f} direct/g={:.2f} mirror/g={:.2f} "
+              "empty_saved={:.0f} reuse_saved={:.0f} dump_hits={:.0f}",
+              i * 10, g28, shown28, peak28, per28(35, shown28), per28(11, shown28),
+              per28(0, shown28), per28(9, shown28), gpu_ms_frame, per28(35, g28),
+              per28(11, g28), per28(0, g28), per28(9, g28),
+              stat_rate[107] > 0 && stat_rate[106] >= 0 ? per28(106, g28) / 1e6 : -1.0,
+              n28[2]/g28, n28[3]/g28, n28[5]/g28, n28[6]/g28, n28[1], n28[4], n28[7]);
+        }
+      }
       REXLOG_INFO(
           "rehd perf t={}s fps_avg={:.1f} gen_fps={:.1f} cpu={:.0f}% "
           "threads={} rss={}MB ft_avg={:.1f}ms ft_p50<={}ms "
@@ -1951,7 +2075,7 @@ int RunAndroidApp(int argc, char** argv) {
     // all append here; no prev/rotation files.
     const std::string log_path = log_file.string();
     if (FILE* probe = std::fopen(log_path.c_str(), "a")) {
-      std::fprintf(probe, "\n=== REHD session Beta 1.0 vc27 single-log ===\n");
+      std::fprintf(probe, "\n=== REHD session Beta 1.0 vc44 single-log ===\n");
       std::fclose(probe);
       rex::cvar::SetFlagByName("log_file", log_path);
     }
@@ -2000,6 +2124,24 @@ int RunAndroidApp(int argc, char** argv) {
       std::filesystem::path(game_data) / "rehd-vc27-fallback.txt", vc27_ec);
   const bool vc27 = options.mali_preset && !vc27_off &&
       options.vulkan_driver != "radv" && options.vulkan_driver != "radv_new";
+  std::error_code ec28;
+  const bool off28 = !game_data.empty() && std::filesystem::is_regular_file(
+      std::filesystem::path(game_data) / "rehd-vc28-fallback.txt", ec28);
+  const bool request28 = vc27 && !off28;
+  auto file29 = [&](const char* name) {
+    std::error_code ec;
+    return !game_data.empty() && std::filesystem::is_regular_file(
+        std::filesystem::path(game_data) / name, ec);
+  };
+  const bool off29 = file29("rehd-vc29-fallback.txt");
+  const bool quality29 = file29("rehd-vc29-540.txt");
+  const int mode29 = !request28 || off29 ? 0 : (quality29 ? 2 : 1);
+  const int rc29 = ::setenv("REHD_VC29", mode29 == 1 ? "1" : mode29 ? "2" : "0", 1);
+  std::fprintf(stderr, "vc29: requested=%d rollback=%d mode=%d env_rc=%d\n",
+               int(mode29 != 0), int(off29 || off28 || vc27_off), mode29, rc29);
+  const int rc28 = ::setenv("REHD_VC28", request28 ? "1" : "0", 1);
+  std::fprintf(stderr, "vc28: requested=%d rollback=%d env_rc=%d\n",
+               int(request28), int(off28 || vc27_off), rc28);
   const int vc27_rc = ::setenv("REHD_VC27", vc27 ? "1" : "0", 1);
   std::fprintf(stderr, "vc27: requested=%d rollback=%d env_rc=%d\n",
                int(vc27), int(vc27_off), vc27_rc);
